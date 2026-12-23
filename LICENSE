@@ -1,0 +1,40 @@
+MIT License
+
+Copyright (c) 2026 The authors of the accompanying football study
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Data & Attribution Notice
+
+The MIT License above applies to the original analysis code in this project,
+including the code listings in Statistical_Syntax_v2.txt.
+
+The authors make their original documentation and aggregate outputs available
+under the Creative Commons Attribution 4.0 International License (CC BY 4.0,
+SPDX: CC-BY-4.0). Give credit to the authors, identify the study and repository
+version, provide the licence link and indicate any changes.
+https://creativecommons.org/licenses/by/4.0/
+
+Neither licence covers third-party data, trademarks, logos or software.
+The source data are Hudl StatsBomb Open Data. They are subject to the
+StatsBomb Public Data User Agreement and the upstream attribution terms.
+Obtain the data directly from the provider. No original match records are
+distributed here. Follow the provider's credit and logo requirements when
+publishing analyses based on the data.
+https://github.com/statsbomb/open-data/tree/4b73468fc5b0f1950f9f66fada70ad3a4f9327cb

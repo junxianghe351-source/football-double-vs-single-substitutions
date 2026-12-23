@@ -1,0 +1,1364 @@
+STATISTICAL SYNTAX   |   SOURCE TEXT FOR INSPECTION
+
+These listings document the design, overlap weighting, resampling, outcome contrasts, sensitivity analyses and numerical checks used in this study. They include the R routines and the two compiled solver sources. Each section is a separate source listing. The sections are not a run order.
+
+These routines refer to locally derived inputs and intermediate products by name. No data, binaries, logs or fitted objects accompany this text. The folder name for private derived inputs is replaced with "derived" and administrative labels with "SUPPLEMENTARY". No statistical expression was changed. The code expects the design matrices, branch ledger, outcomes, cluster draws and verification files in their original schema. Aggregate tables alone are insufficient to execute these routines. Input preparation from the licensed source and a portable execution environment are separate steps for repository release. For a separate primary analysis workflow, see the reader guide. The listings here retain the original file dependencies.
+
+R 4.6.1 with splines, data.table and jsonlite. C++17 with Accelerate.
+See Appendix A for the original aggregate exports and software versions.
+
+CONTENTS
+audit_3a_gate_v12.R
+nc_aggregate_v12.R
+common_3b.R
+refit_locked_3b.R
+estimate_main_3b.R
+estimate_sensitivity_3b.R
+stage_iptw_3b.R
+stage_late_3b.R
+branch_audit_3b.R
+dependency_3b.R
+intervals_3b.R
+check_solver_3b.R
+check_diff_3b.R
+newton_3b.cpp
+newton_diff_3b.cpp
+
+===== audit_3a_gate_v12.R =====
+# Design stage. Run from the blinded design directory. No general-purpose data path.
+suppressPackageStartupMessages({library(splines); library(data.table); library(jsonlite)})
+stopifnot(getRversion()=="4.6.1",basename(getwd())%in%c("blinded_3a_v12","strict","noA3"))
+data.table::setDTthreads(1L)
+vtag=if(basename(getwd())=="blinded_3a_v12") "main" else basename(getwd())
+if(vtag!="main")stopifnot(basename(dirname(getwd()))=="blinded_3a_v12")
+add_source=vtag!="noA3"
+options(digits=17,stringsAsFactors=FALSE,scipen=20)
+save0=function(x,n){stopifnot(!file.exists(n));fwrite(x,n,na="NA",quote="auto")}
+js=function(x,n){stopifnot(!file.exists(n));write_json(x,n,pretty=TRUE,digits=NA,auto_unbox=TRUE,na="string")}
+hash=function(n)strsplit(system2("shasum",c("-a","256",n),stdout=TRUE)," +")[[1]][1]
+read0=function(n)fread(n,na.strings=c("","NA"),colClasses=list(character=c("row_uid","match_cluster_id","stratum")),showProgress=FALSE)
+cats=list(score3=c("draw","behind","ahead"),remP_f=c("5","4","3"),remP_o=c("5","4","3"),remW_o=c("3","2"),
+ ht_f=c("0","1","2"),ht_o=c("0","1","2"),last_owner=c("focal","other","UNKNOWN"),last_zone=c("middle","back","front","UNKNOWN"),
+ dead_hint=c("other","foul","out","goal","UNKNOWN"),knockout=c("0","1","UNKNOWN"))
+numericX=strsplit("gd home_list policy bench_f bench_o bench_proxy_f bench_proxy_o since_f since_o none_f none_o yc_f yc_o inj_f inj_o rF_f rF_o rPass_f rPass_o rShot_f rShot_o rShare earlyPass earlyShot earlyShare"," ")[[1]]
+keyhist=c("rF_f","rF_o","rPass_f","rPass_o","rShot_f","rShot_o","earlyPass","earlyShot")
+binaryX=c("home_list","policy","bench_proxy_f","bench_proxy_o","none_f","none_o","inj_f","inj_o")
+header=c("row_uid","match_cluster_id","stratum","competition_id","season_id","source_group","window_order","A","B_cat","elig_flags","sec2",names(cats),numericX)
+makeX=function(d,full=TRUE){
+ n=nrow(d);s=d$stratum; cs=paste(d$competition_id,d$season_id,sep="/")
+ z=list();varlist=list();ind=binaryX
+ for(k in numericX){
+    v=as.numeric(d[[k]]);u=is.na(v)
+    if(any(u)){
+       vv=v;glob=if(all(u))0 else median(v[!u])
+       for(g in unique(cs[u])){
+           sel=cs==g;t=v[sel & !u]
+           vv[sel & u]=if(length(t))median(t) else glob
+       }
+       v=vv;ki=paste0("missing_",k);z[[ki]]=as.numeric(u);ind=c(ind,ki)
+    }
+    z[[k]]=v
+ }
+ for(k in names(cats)){
+    a=as.character(d[[k]]);a[is.na(a)]="UNKNOWN";lv=cats[[k]]
+    stopifnot(all(a %in% lv))
+    for(v in lv){
+        nm=paste(k,v,sep="_");b=as.numeric(a==v);ind=c(ind,nm)
+        if(v==lv[1])varlist[[nm]]=b else z[[nm]]=b
+    }
+ }
+ # Four prespecified products of unstandardized indicators, then scale once.
+ if(add_source){
+   for(gg in c("women_tournament","men_tournament")){
+     for(vv in c("ht_o_0","last_zone_front")){
+       nm=paste0("src_",gg,"__",vv)
+       z[[nm]]=as.numeric(d$source_group==gg)*(if(vv=="ht_o_0")varlist$ht_o_0 else z$last_zone_front)
+       ind=c(ind,nm)
+     }
+   }
+ }
+ varlist$sec2=d$sec2
+ ns3=splines::ns(d$sec2,knots=c(540,1200),Boundary.knots=c(120,1800),intercept=FALSE)
+ for(j in 1:3) z[[paste0("sec_ns",j)]]=as.numeric(ns3[,j])
+ for(g in c("ahead","behind"))z[[paste0("time_x_",g)]]=(d$sec2-960)/600*as.numeric(d$score3==g)
+ varlist$rF_net=z$rF_f-z$rF_o;varlist$rShot_net=z$rShot_f-z$rShot_o
+ id=factor(s,levels=sort(unique(s)))
+ it=diag(nlevels(id))[as.integer(id),,drop=FALSE];colnames(it)=paste0("layer_",levels(id))
+ ind=c(ind,colnames(it))
+ raw=do.call(cbind,z);center=colMeans(raw)
+ Z=sweep(raw,2,center);sd0=sqrt(colMeans(Z^2));keep=sd0>0 & (apply(raw,2,max)!=apply(raw,2,min))
+ M=cbind(it,sweep(Z[,keep,drop=FALSE],2,sd0[keep],"/"))
+ stopifnot(all(is.finite(M)))
+ list(M=M,pen=c(rep(0,ncol(it)),rep(1,sum(keep))),raw=if(full)cbind(raw,do.call(cbind,varlist),it) else NULL,
+   binary=ind,removed=colnames(raw)[!keep],center=center,sd=sd0,levels=levels(id))
+}
+solve_logit=function(M,y,pen){
+ q=function(b){t=as.vector(M%*%b);sum(pmax(t,0)+log1p(exp(-abs(t)))-y*t)+sum(b*b*pen)/2}
+ grad=function(b)as.vector(crossprod(M,plogis(M%*%b)-y))+pen*b
+ b=numeric(ncol(M));method="Newton";tol=1e-7
+ for(it in 0:200){
+    p=as.vector(plogis(M%*%b));g=as.vector(crossprod(M,p-y))+pen*b
+    if(max(abs(g))<=tol || it==200)break
+    H=crossprod(M*sqrt(p*(1-p)));diag(H)=diag(H)+pen
+    step=tryCatch(as.vector(solve(H,g)),error=function(e)NA_real_)
+    if(any(!is.finite(step)))break
+    scale=1;obj=q(b);slope=sum(g*step);accepted=FALSE
+    for(j in 0:40){
+        new=b-scale*step
+        if(q(new)<=obj-1e-4*scale*slope){b=new;accepted=TRUE;break}
+        scale=scale/2
+    }
+    if(!accepted)break
+ }
+ nb=b;ng=max(abs(grad(nb)));ne=as.vector(plogis(M%*%nb));ni=it
+ bg=NA_real_;bexit=NA_integer_;attempt=FALSE;delta=NA_real_
+ if(ng>tol){
+    method="BFGS";tol=1e-6
+    op=optim(numeric(ncol(M)),q,grad,method="BFGS",control=list(maxit=2000,reltol=1e-15))
+    b=op$par;it=unname(op$counts[1]);bg=max(abs(grad(b)));bexit=op$convergence
+    be=as.vector(plogis(M%*%b))
+    # No modification to either previous success. One fully guarded step only.
+    if(all(is.finite(c(nb,b,ng,bg,ne,be))) && ng>1e-7 && ng<=1e-3 && bg>1e-6 &&
+       all(ne>0 & ne<1 & be>0 & be<1)){
+       attempt=TRUE
+       H=crossprod(M*sqrt(ne*(1-ne)));diag(H)=diag(H)+pen
+       cand=tryCatch(nb-as.vector(solve(H,grad(nb))),error=function(e)NA_real_)
+       if(all(is.finite(cand))){
+         p=as.vector(plogis(M%*%cand));cg=grad(cand);gm=max(abs(cg));oldq=q(nb);delta=q(cand)-oldq
+         if(all(is.finite(c(p,cg,oldq,delta))) && all(p>0 & p<1) && gm<=1e-7 && gm<.5*ng &&
+            abs(delta)<=64*.Machine$double.eps*max(1,abs(oldq)) && max(abs(cg[pen==0]))<=1e-5){
+             b=cand;method="LOCAL_NEWTON_OK";tol=1e-7;it=1L
+         }
+       }
+    }
+ }
+ eta=as.vector(M%*%b);e=plogis(eta);gm=max(abs(grad(b)))
+ reason=if(!all(is.finite(c(e,eta,gm,b)))) "NONFINITE" else if(any(e<=0|e>=1)) "BOUNDARY" else if(gm>tol) "GRADIENT" else "OK"
+ list(e=e,eta=eta,beta=b,method=method,iterations=it,maxgrad=gm,ok=reason=="OK",reason=reason,
+      ng=ng,ni=ni,bg=bg,bexit=bexit,attempt=attempt,delta=delta)
+}
+
+
+smdvec=function(X,a,w,bin){
+  u=which(a==0);v=which(a==1);av0=colMeans(X[u,,drop=FALSE]);av1=colMeans(X[v,,drop=FALSE])
+  num=function(j,avg)colSums(sweep(X[j,,drop=FALSE],2,avg)^2)/(length(j)-1)
+  var0=num(u,av0);var1=num(v,av1)
+  bs=colnames(X)%in%bin
+  var0[bs]=av0[bs]*(1-av0[bs]);var1[bs]=av1[bs]*(1-av1[bs])
+  den=sqrt((var0+var1)/2)
+  wav=function(j)colSums(X[j,,drop=FALSE]*w[j])/sum(w[j])
+  w1=wav(v);w0=wav(u)
+  safe=function(b)ifelse(den>0,abs(b)/den,ifelse(abs(b)<1e-12,0,Inf))
+  data.table(variable=colnames(X),mean_single=av0,mean_double=av1,weighted_single=w0,weighted_double=w1,denominator=den,
+      abs_raw=safe(av1-av0),abs_weighted=safe(w1-w0))
+}
+ess=function(w)sum(w)^2/sum(w*w)
+fit_main=function(){
+ stopifnot(!file.exists("weights_lock.json"),!file.exists("nc_3a_summary.json"))
+ a=read0("design_3a.csv");stopifnot(setequal(names(a),header),ncol(a)==length(header),!anyDuplicated(a$row_uid),
+ all(a$A%in%c(0L,1L)),all(a$window_order%in%1:2),all(a$sec2>=120 & a$sec2<1800))
+ setorder(a,row_uid)
+ counts=a[,.(singles=sum(A==0),doubles=sum(A==1),rows=.N),by=.(competition_id,season_id,source_group,window_order,stratum)]
+ counts[,`:=`(kept=pmin(singles,doubles)>=5,fragile=pmin(singles,doubles)%between%c(5,9))]
+ d=a[stratum%in%counts[kept==TRUE,stratum]]
+ mm=makeX(d);f=solve_logit(mm$M,d$A,mm$pen)
+ stopifnot(f$ok)
+ d[,e:=f$e];d[,w:=ifelse(A==1,1-e,e)]
+ lay=d[,.(W0=sum(w[A==0]),W1=sum(w[A==1]),L=max(.05,min(e[A==0]),min(e[A==1])),U=min(.95,max(e[A==0]),max(e[A==1]))),by=stratum]
+ lay[,H:=(W0+W1)/2];lay[,pi:=H/sum(H)];lay[,error:=abs(W0-W1)]
+ maxerr=max(lay$error);stopifnot(maxerr<=1e-5)
+ stats=merge(counts,lay,by="stratum",all.x=TRUE)
+ stats[kept==FALSE,pi:=0]
+ setorder(stats,competition_id,season_id,window_order)
+ d[lay,on="stratum",`:=`(pi=i.pi,L=i.L,U=i.U)]
+ d[,p:=pi*w/sum(w),by=.(stratum,A)]
+ d[,inside:=e>=L&e<=U]
+ stopifnot(max(abs(d[,sum(p),by=A]$V1-1))<1e-10)
+ stopifnot(sum(startsWith(colnames(mm$M),"src_"))<=4L)
+ save0(d[,.(row_uid,match_cluster_id,stratum,competition_id,season_id,source_group,A,e,w,p,pi,L,U,inside)],"weights_3a.csv")
+ save0(data.table(term=colnames(mm$M),b=f$beta,penalty=mm$pen),"propensity_terms.csv")
+ save0(data.table(column=names(mm$center),center=as.numeric(mm$center),scale=as.numeric(mm$sd),omitted=names(mm$center)%in%mm$removed),"standardization.csv")
+ sets=c(list(overall=seq_len(nrow(d))),split(seq_len(nrow(d)),d$source_group),split(seq_len(nrow(d)),d$stratum))
+ bal=rbindlist(lapply(names(sets),function(k){
+    j=sets[[k]];q=smdvec(mm$raw[j,,drop=FALSE],d$A[j],d$p[j],mm$binary)
+    q[,scope:=k];q
+ }))
+ save0(bal,"balance_3a.csv")
+ mx=bal[,.(raw_max=max(abs_raw),raw_var=variable[which.max(abs_raw)],weighted_max=max(abs_weighted),weighted_var=variable[which.max(abs_weighted)]),by=scope]
+ save0(mx,"balance_max_3a.csv")
+ miss=rbindlist(lapply(c(numericX,names(cats)),function(k)d[,.(variable=k,missing=sum(is.na(get(k))|as.character(get(k))=="UNKNOWN"),total=.N,key_history=k%in%keyhist),by=A]))
+ miss[,rate:=missing/total];save0(miss,"missing_x_3a.csv")
+ # Sorted full-season grid. Empty supported cells are structural zero weight, not missing fixtures.
+ grid=fread("initiative_structure_by_season.csv")[,.(competition_id,season_id,source_group,indexed,admissible)]
+ allkeys=CJ(competition_id=0,window_order=1:2);allkeys=rbind(copy(grid)[,window_order:=1L],copy(grid)[,window_order:=2L])
+ allkeys[,stratum:=paste(competition_id,season_id,window_order,sep="/")]
+ sm=d[,.(K_single=ess(p[A==0]),K_double=ess(p[A==1]),support_single=sum(inside & A==0),support_double=sum(inside & A==1)),by=stratum]
+ stats=merge(allkeys[,.(stratum,competition_id,season_id,source_group,window_order)],stats,all.x=TRUE,by=c("stratum","competition_id","season_id","source_group","window_order"))
+ stats[is.na(rows),`:=`(singles=0,doubles=0,rows=0,kept=FALSE,fragile=FALSE,pi=0)]
+ stats=merge(stats,sm,by="stratum",all.x=TRUE);setorder(stats,competition_id,season_id,window_order);save0(stats,"layers_3a.csv")
+ for(nm in c("season","source")){
+    key=if(nm=="season")c("competition_id","season_id","source_group") else "source_group"
+    ag=grid[,.(index_n=sum(indexed),clean_n=sum(admissible)),by=key]
+    ng=a[,.(raw_n=.N,raw_single=sum(A==0),raw_double=sum(A==1)),by=key]
+    wt=d[,.(n=.N,single=sum(A==0),double=sum(A==1),matches=uniqueN(match_cluster_id),pi=sum(p)/2,
+       arm0=sum(w[A==0]),arm1=sum(w[A==1]),K_single=ess(p[A==0]),K_double=ess(p[A==1])),by=key]
+    wt[,raw_weight_share_single:=arm0/sum(arm0)];wt[,raw_weight_share_double:=arm1/sum(arm1)]
+    ag=merge(merge(ag,ng,all.x=TRUE,by=key),wt,all.x=TRUE,by=key)
+    for(j in c("n","single","double","raw_n","raw_single","raw_double","matches","pi","arm0","arm1","raw_weight_share_single","raw_weight_share_double"))set(ag,which(is.na(ag[[j]])),j,0)
+    ag[,`:=`(index_pct=100*index_n/sum(index_n),raw_eligible_pct=100*raw_n/sum(raw_n),eligible_pct=100*n/sum(n),weight_pct=100*pi,
+        keep_single=single/raw_single,keep_double=double/raw_double)]
+    stopifnot(abs(sum(ag$pi)-1)<1e-10)
+    save0(ag,paste0(nm,"_weights_3a.csv"))
+ }
+
+
+ mass=d[,.(u0=sum(p[A==0]),u1=sum(p[A==1])),by=match_cluster_id]
+ kappa=with(mass,sum((u0+u1)^2)/sum(u0^2+u1^2));stopifnot(kappa>=1,kappa<=2)
+ arm=rbindlist(lapply(0:1,function(x){
+    g=d[A==x];n=nrow(g);n0=sum(a$A==x)
+    qs=as.list(setNames(quantile(g$e,probs=c(0,.01,.05,.25,.5,.75,.95,.99,1),names=FALSE,type=7),c("min_e","e01","e05","e25","e50","e75","e95","e99","max_e")))
+    topn=ceiling(n/100);u=if(x==1)mass$u1 else mass$u0;C=1/sum(u^2)
+    cbind(data.table(A=x,N0=n0,N=n,retention=n/n0,clusters=sum(u>0),K=ess(g$p),C=C,kappa=kappa,E=C/kappa,
+      support_n=sum(g$inside),R=sum(g$inside)/n0,support_mass=sum(g$p[g$inside]),extreme=mean(g$e<.05|g$e>.95),
+      max_p=max(g$p),top_n=topn,top_mass=sum(sort(g$p,decreasing=TRUE)[seq_len(topn)])),as.data.table(qs))
+ }))
+ save0(arm,"arm_diagnostics_3a.csv")
+ dmin=2.801585218*sqrt(sum(1/arm$E));dk=2.801585218*sqrt(sum(1/arm$K))
+ stopifnot(abs(dmin-2.801585218*sqrt(sum((mass$u1+mass$u0)^2)))<1e-12)
+ scenario=data.table(assumption=c(rep("entries",3),rep("nonpenalty_expected",3)),assumed_SD=c(4,5,6,.25,.35,.45))
+ scenario[,`:=`(guarded_d=dmin,kish_d=dk,guarded_units=assumed_SD*dmin,kish_units=assumed_SD*dk)]
+ save0(scenario,"assumed_precision_3a.csv")
+ # S6 feasibility under the locked logit. No matched performance metrics.
+ eta=f$eta;cal=.20*sd(eta);pairs=lapply(which(d$A==1),function(j)which(d$A==0&d$stratum==d$stratum[j]&d$match_cluster_id!=d$match_cluster_id[j]&abs(eta[j]-eta)<=cal))
+ hit=lengths(pairs)>0;sg=unique(unlist(pairs));db=which(d$A==1)[hit]
+ save0(data.table(caliper=cal,double=length(db),unique_single=length(sg),matched_strata=uniqueN(d$stratum[db]),matches=uniqueN(d$match_cluster_id[c(db,sg)]),pairs=sum(lengths(pairs))),"s6_caliper_preview.csv")
+ # These are the only quantities subsequently admitted by the NC summarizer.
+ basefiles=c("design_3a.csv","bootstrap_frame.csv","weights_3a.csv","layers_3a.csv","propensity_terms.csv","standardization.csv","projection_qc.json","balance_3a.csv","arm_diagnostics_3a.csv","season_weights_3a.csv","source_weights_3a.csv")
+ digest=setNames(lapply(basefiles,hash),basefiles)
+ js(list(locked=TRUE,variant=vtag,extra_interactions=sum(startsWith(colnames(mm$M),"src_")),newton_gradient=f$ng,bfgs_gradient=f$bg,local_attempt=f$attempt,utc=format(Sys.time(),tz="UTC",usetz=TRUE),R=as.character(getRversion()),loss="summed",lambda=1,columns=ncol(mm$M),
+    converged=f$ok,method=f$method,iterations=f$iterations,gradient=f$maxgrad,intercept_check=maxerr,layer_check=maxerr<=1e-5,
+    mde=dmin,kish_mde=dk,kappa=kappa,hashes=digest),"weights_lock.json")
+ cat("fixed propensity locked",nrow(d),"rows;",nrow(lay),"strata;",f$method,"maxgrad",f$maxgrad,"max layer error",maxerr,"\n")
+}
+gate=function(){
+ lock=fromJSON("weights_lock.json");for(n in names(lock$hashes))stopifnot(lock$hashes[[n]]==hash(n))
+ a=fread("arm_diagnostics_3a.csv");l=fread("layers_3a.csv");s=fread("season_weights_3a.csv")
+ g=fread("source_weights_3a.csv");mx=fread("balance_max_3a.csv")
+ nc=fromJSON("nc_3a_summary.json");stopifnot(nc$lock_sha256==hash("weights_lock.json"))
+ q=fromJSON("projection_qc.json");st=q$counts
+ miss=fread("missing_x_3a.csv")[key_history==TRUE]
+ allmax=mx[scope=="overall"]$weighted_max
+ mm=merge(g[pi>0],mx,by.x="source_group",by.y="scope")
+ judge=function(red,green)if(isTRUE(red))"STOP-LOSS" else if(isTRUE(green))"PASS" else "CAUTION"
+ out=list()
+ add=function(name,red,green,metric,source){
+    out[[length(out)+1L]]<<-data.table(number=length(out)+1L,criterion=name,decision=judge(red,green),observed=metric,evidence=source)
+ }
+ f=function(...)paste(...,collapse=" ")
+ b="arm_diagnostics_3a.csv"
+ add("rows",min(a$N)<300,min(a$N)>=450,f("N2",a$N[2],"N1",a$N[1]),b)
+ add("ESS",min(a$K)<250||min(a$E)<200,min(a$K)>=350&&min(a$E)>=300,f("min K",min(a$K),"min E",min(a$E)),b)
+ add("MDE",!is.finite(lock$mde)||lock$mde>.25,lock$mde<=.2,f("d",lock$mde),"assumed_precision_3a.csv")
+ add("common support",min(a$R)<.65,min(a$R)>=.80,f("min R",min(a$R)),b)
+ weak=sum(l[fragile==TRUE]$pi);big=max(s$pi)
+ add("fragility or dominance",weak>.25||big>.65,weak<=.10&&big<=.40&&nrow(mm)==3,f("weak",weak,"max",big,"sources",nrow(mm)),"layers_3a.csv")
+ add("overall balance",allmax>=.10,allmax<.05,f(mx[scope=="overall"]$weighted_var,allmax),"balance_max_3a.csv")
+ add("within sources",any(mm$pi>=.20&mm$weighted_max>=.20),all(mm$weighted_max<.10),f("max",max(mm$weighted_max)),"balance_max_3a.csv")
+ cv=min(unlist(nc$coverage));nr=as.numeric(nc$abs_weighted);mh=max(miss$rate)
+ add("holdout & missingness",!is.finite(nr)||cv<.75||nr>=.20||mh>.20,cv>=.90&&nr<.10&&mh<=.05,f("coverage",cv,"NC",nr,"missing",mh),"nc_3a_summary.json + missing_x_3a.csv")
+ pr=st$pairs_triggered/st$pairs_total;tr=st$restart_unconfirmed/st$restart_denominator
+ cards=fread("ambiguous_cards_3a.csv");unclosed=sum(cards$closure!="RULE_DEFAULT_CLOSED")
+ add("adjacent pairs & restart",unclosed>0||st$restart_denominator==0||isTRUE(pr>=.10)||tr>=.10,st$pairs_total>0&&pr<.05&&tr<.05&&q$blind_reviewers==2,
+ f("9a",st$pairs_triggered,"/",st$pairs_total,"=",pr,"restart",st$restart_unconfirmed,"/",st$restart_denominator,"=",tr,"unclosed",unclosed,"second reviewer unavailable","9b fine/coarse",q$p1[["9b_fine"]],q$p1[["9b_coarse"]],"of",q$p1[["9b_dual_outfield"]],"9c",q$p1[["9c_cross"]],"of",st$pairs_total),"funnel_3a.csv + ambiguous_cards_3a.csv + p1_bridge_audit_3a.csv")
+ add("propensity & weight tails",max(a$extreme)>=.15||max(a$max_p)>.025,max(a$extreme)<.05&&max(a$max_p)<=.01,f("extreme",max(a$extreme),"max p",max(a$max_p)),b)
+ loss=st$structural_loss/1141
+ add("structural loss",loss>.10,loss<=.05,f(st$structural_loss,"of 1141",loss),"funnel_3a.csv")
+ ok=lock$converged&&lock$layer_check&&lock$lambda==1&&q$locked_inputs$git_failed==0&&q$locked_inputs$sha256_failed==0&&q$locked_inputs$writable_paths==0&&
+ q$numeric_performance_fields_projected_after_cutoff==0&&q$source_authority=="protocol v1.2"&&nchar(q$unit_test)==64&&sum(s$index_n)==1141
+ add("authorization & execution",!ok,ok,f(lock$method,"max gradient",lock$gradient,"max layer error",lock$intercept_check),"weights_lock.json + projection_qc.json")
+ z=rbindlist(out);stopifnot(nrow(z)==12)
+ overall=judge(any(z$decision=="STOP-LOSS"),all(z$decision=="PASS"))
+ save0(z,"gate_3a_v12.csv")
+ js(list(variant=vtag,overall=overall,counts=as.list(table(z$decision)),checks=z,compliance="NOT_ASSESSED_AT_DESIGN_STAGE",analysis_authorisation=FALSE),"gate_3a_v12.json")
+ print(z[,.(criterion,decision)])
+}
+args=commandArgs(trailingOnly=TRUE)
+if(identical(args,"--fit"))fit_main() else if(identical(args,"--gate"))gate() else if(!identical(args,"--lib"))stop("Specify fit or gate")
+
+===== nc_aggregate_v12.R =====
+# Isolated, noninteractive process. Holdout vector arrives only on stdin, is never saved.
+# Only B fixed-design refits for the design shares and the lagged balance check.
+Sys.setenv(VECLIB_MAXIMUM_THREADS=1,OPENBLAS_NUM_THREADS=1,OMP_NUM_THREADS=1)
+variant=commandArgs(trailingOnly=TRUE)[1]
+stopifnot(variant%in%c("main","strict","noA3"))
+rootS=if(variant=="main")"../scripts" else "../../scripts"
+commandArgs=function(trailingOnly=TRUE)"--lib"
+source(file.path(rootS,"audit_3a_gate_v12.R"),local=TRUE)
+rm(commandArgs)
+stopifnot(variant==vtag)
+lock=fromJSON("weights_lock.json");for(n in names(lock$hashes))stopifnot(lock$hashes[[n]]==hash(n))
+stopifnot(lock$converged,lock$layer_check,lock$locked)
+ww=read0("weights_3a.csv")
+a=read0("design_3a.csv")
+d=a[match(ww$row_uid,a$row_uid)]
+stopifnot(identical(ww$row_uid,d$row_uid),identical(d$A,ww$A))
+v=scan(file("stdin","r"),what=double(),na.strings="NA",quiet=TRUE)
+stopifnot(length(v)==nrow(d))
+layer=fread("layers_3a.csv")[kept==TRUE]
+levels0=layer$stratum;ns0=length(levels0);si=match(d$stratum,levels0)
+windex=paste(layer$competition_id,layer$season_id,sep="/")
+groupkey=unique(layer$source_group);seasonkey=unique(windex)
+sums=function(x,idx,n){
+   v=rowsum(x,idx,reorder=FALSE);z=numeric(n);z[as.integer(rownames(v))]=v[,1];z
+}
+balance=function(x,a,w,si,pi){
+ ok=is.finite(x);arm0=ok&a==0;arm1=ok&a==1
+ s0=sums(w*arm0,si,ns0);s1=sums(w*arm1,si,ns0)
+ common=s0>0&s1>0;u=arm0&common[si];v=arm1&common[si]
+ cv0=sum(u)/sum(a==0);cv1=sum(v)/sum(a==1)
+ if(min(sum(u),sum(v))<2)return(c(raw=NA_real_,weighted=NA_real_,cv0=cv0,cv1=cv1))
+ z=pi/sum(pi[common])
+ p0=w[u]*z[si[u]]/s0[si[u]];p1=w[v]*z[si[v]]/s1[si[v]]
+ stopifnot(abs(sum(p0)-1)<1e-9,abs(sum(p1)-1)<1e-9)
+ den=sqrt((var(x[u])+var(x[v]))/2)
+ diff=mean(x[v])-mean(x[u]);adj=sum(p1*x[v])-sum(p0*x[u])
+ divide=function(b)if(den==0)ifelse(abs(b)<1e-12,0,Inf) else b/den
+ c(raw=divide(diff),weighted=divide(adj),cv0=cv0,cv1=cv1)
+}
+hold=balance(v,d$A,ww$w,si,layer$pi)
+asout=list(lock_sha256=hash("weights_lock.json"),utc=format(Sys.time(),tz="UTC",usetz=TRUE),
+ window="L15=[T*-1500,T*-600)",raw=unname(hold[1]),weighted=unname(hold[2]),abs_raw=abs(unname(hold[1])),abs_weighted=abs(unname(hold[2])),
+ coverage=list(single=unname(hold[3]),double=unname(hold[4])),available=list(single=round(sum(d$A==0)*hold[3]),double=round(sum(d$A==1)*hold[4])),
+ rowwise_output=FALSE,design_modification=FALSE)
+if(!file.exists("nc_3a_summary.json"))js(asout,"nc_3a_summary.json")
+old=fromJSON("nc_3a_summary.json");stopifnot(old$lock_sha256==asout$lock_sha256,abs(old$weighted-asout$weighted)<1e-11)
+if(variant!="main"){cat("Comparator aggregate locked.\n");quit(save="no",status=0)}
+cat("Locked holdout summary created. Beginning whole-match design intervals.\n")
+frame=fread("bootstrap_frame.csv");fg=split(seq_len(nrow(frame)),factor(paste(frame$competition_id,frame$season_id),levels=unique(paste(frame$competition_id,frame$season_id))))
+midx=match(d$match_cluster_id,frame$match_cluster_id)
+stopifnot(!anyNA(midx),nrow(frame)==sum(fread("season_weights_3a.csv")$clean_n))
+B=5000;RNGkind("L'Ecuyer-CMRG","Inversion","Rejection");set.seed(20261217)
+mult=matrix(0L,nrow=nrow(frame),ncol=B)
+for(i in seq_len(B))for(vg in fg){
+    ng=length(vg);mult[vg,i]=tabulate(sample.int(ng,ng,replace=TRUE),nbins=ng)
+}
+if(!file.exists("design_multiplicities.rds"))saveRDS(mult,"design_multiplicities.rds",compress=FALSE)
+stopifnot(identical(mult,readRDS("design_multiplicities.rds")))
+# This snapshot has no missing numeric X. A resample cannot introduce missing values.
+# Cache deterministic, rowwise transforms only. Repeat centering, scaling and refitting.
+base=makeX(d);cached=base$raw[,names(base$center),drop=FALSE]
+hasna=anyNA(d[,..numericX]);it=diag(ns0)
+Bmat=matrix(NA_real_,B,4+length(groupkey)+length(seasonkey))
+colnames(Bmat)=c("NC_signed_raw","NC_signed_weighted","NC_abs_raw","NC_abs_weighted",groupkey,seasonkey)
+lost=numeric(B);status=rep("OK",B)
+run=function(idx){
+  jj=rep.int(seq_len(nrow(d)),mult[midx,idx]);g=si[jj];tr=d$A[jj]
+  kept=tabulate(g[tr==1],ns0)>0&tabulate(g[tr==0],ns0)>0
+  lost[idx]<<-sum(layer$pi[!kept])
+  if(lost[idx]>.10||!any(kept))return("LOST_STRATA")
+  j=jj[kept[g]];g=si[j];tr=d$A[j]
+  if(!hasna){
+      X=cached[j,,drop=FALSE];Z=sweep(X,2,colMeans(X));s=sqrt(colMeans(Z^2))
+      keep=s>0 & apply(X,2,function(x)min(x)!=max(x))
+      M=cbind(it[g,kept,drop=FALSE],sweep(Z[,keep,drop=FALSE],2,s[keep],"/"))
+      pen=c(rep(0,sum(kept)),rep(1,sum(keep)))
+  }else{mm=makeX(d[j]);M=mm$M;pen=mm$pen}
+  fit=solve_logit(M,tr,pen)
+  meta<<-list(method=fit$method,reason=fit$reason,newton_gradient=fit$ng,newton_steps=fit$ni,
+    bfgs_gradient=fit$bg,bfgs_exit=fit$bexit,local_attempt=fit$attempt,local_delta=fit$delta,
+    final_gradient=fit$maxgrad,layer_error=NA_real_,slopes=sum(pen),layers=sum(kept))
+  if(!fit$ok)return("FIT")
+  w=ifelse(tr==1,1-fit$e,fit$e)
+  u1=sums(w*tr,g,ns0);u0=sums(w*(1-tr),g,ns0)
+  meta$layer_error<<-max(abs(u1-u0))
+  if(max(abs(u1-u0))>1e-5)return("LAYER")
+  pi=(u1+u0)/sum(u1+u0)
+  b=balance(v[j],tr,w,g,pi)
+  Bmat[idx,]<<-c(b[1:2],abs(b[1:2]),sums(pi,match(layer$source_group,groupkey),length(groupkey)),sums(pi,match(windex,seasonkey),length(seasonkey)))
+  if(any(!is.finite(b)))return("HOLDOUT_UNDEFINED")
+  "OK"
+}
+# All randomness is generated before forking. No cluster here writes individual NC values.
+single_rep=function(i){
+  meta<<-list(method="NONE",reason="BEFORE_FIT")
+  st=tryCatch(run(i),error=function(e)"NUMERICAL_ERROR")
+  if(i%%500==0)cat(format(Sys.time(),tz="UTC",usetz=TRUE),"replicate",i,"finished\n")
+  list(values=Bmat[i,],log=c(list(replicate=i,lost_original_mass=lost[i],status=st),meta))
+}
+res=parallel::mclapply(seq_len(B),single_rep,mc.cores=5L,mc.preschedule=TRUE,mc.set.seed=FALSE)
+stopifnot(all(vapply(res,is.list,logical(1))))
+Bmat=do.call(rbind,lapply(res,"[[","values"))
+detail=rbindlist(lapply(res,"[[","log"),use.names=TRUE,fill=TRUE)
+stopifnot(identical(detail$replicate,seq_len(B)))
+status=detail$status
+save0(detail,"design_replicate_qc.csv")
+tally=detail[,.N,by=.(status,method,reason,local_attempt)]
+save0(tally,"solver_counts_v12.csv");print(tally)
+ci=rbindlist(lapply(seq_len(ncol(Bmat)),function(j){
+    v0=Bmat[,j];x=v0[is.finite(v0)&status=="OK"];q=if(length(x)>=4750)quantile(x,c(.025,.975),type=7,names=FALSE) else c(NA,NA)
+    data.table(metric=colnames(Bmat)[j],valid=length(x),B=B,lo=q[1],hi=q[2],se=if(length(x)>=4750)sd(x) else NA_real_)
+}))
+save0(ci,"design_intervals_3a.csv")
+
+cat("Design intervals complete. Holdout observations discarded.\n")
+
+===== common_3b.R =====
+script=normalizePath(sub("^--file=","",grep("^--file=",commandArgs(FALSE),value=TRUE)[1]))
+P=dirname(script);A=dirname(P);D=file.path(A,"blinded_3a_v12");O=file.path(A,"results_3b")
+I=file.path(O,"derived");L=file.path(O,"logs");T=file.path(O,"tables")
+Sys.umask("0077");setwd(D)
+commandArgs=function(trailingOnly=TRUE)"--lib"
+source(file.path(P,"audit_3a_gate_v12.R"),local=TRUE)
+rm(commandArgs)
+QC=fromJSON(file.path(L,"outcome_qc_3b.json"))
+stopifnot(QC$clock_failures==0,QC$mirror_failures==0,QC$segment_failures==0,hash(file.path(I,"outcomes_3b.csv"))==QC$outcome_hash)
+tab=function(z,name,folder=T){
+    p=file.path(folder,name)
+    if(file.exists(p)){b=tempfile(tmpdir=L);fwrite(z,b,na="NA");stopifnot(identical(hash(p),hash(b)));unlink(b)}
+    else save0(z,p)
+}
+rds=function(z,name){
+ p=file.path(I,name)
+ if(file.exists(p))stopifnot(identical(readRDS(p),z)) else saveRDS(z,p,compress=FALSE)
+}
+ledger=fread(file.path(I,"candidate_ledger_3b.csv"),na.strings=c("","NA"),colClasses=list(character=c("token","row_uid","stratum","B_cat")))
+out=fread(file.path(I,"outcomes_3b.csv"),na.strings=c("","NA"))
+stopifnot(identical(ledger$token,out$token))
+dat=cbind(ledger,out[, -1,with=FALSE])
+frame=fread(file.path(I,"match_frame_3b.csv"))
+ww=read0("weights_3a.csv")
+d=dat[match(ww$row_uid,dat$row_uid)]
+baseframe=frame[clean==1]
+lay=fread("layers_3a.csv")[kept==TRUE]
+midx=match(d$game,baseframe$game)
+mult=readRDS('design_multiplicities.rds');B=5000L
+stopifnot(nrow(d)==1570,nrow(frame)==1141,all(d$A==ww$A),all(baseframe$cluster[midx]==ww$match_cluster_id),all(d$stratum==ww$stratum),all(d$locked==1))
+lock=fromJSON('weights_lock.json')
+for(k in names(lock$hashes))stopifnot(hash(k)==lock$hashes[[k]])
+eFile=file.path(I,"locked_refits_3b.rds")
+getE=function(){
+    o=readRDS(eFile);stopifnot(identical(d$row_uid,o$uid),identical(dim(o$e),c(1570L,5000L)));o$e
+}
+# sum by fixed arm/layer cell. Zeros even for empty cells.
+bins=function(v,g,n){
+    x=rowsum(v,g,reorder=FALSE);p=numeric(n);p[as.integer(rownames(x))]=x[,1];p
+}
+wave=function(a,g,ns,w,mask=NULL,target=NULL){
+    if(!is.null(mask))w[!mask]=0
+    key=g+ns*a
+    tot=bins(w,key,2L*ns);i=seq_len(ns)
+    mass=if(is.null(target))tot[i]+tot[i+ns] else target
+    mass[tot[i]<=0|tot[i+ns]<=0]=0
+    if(sum(mass)<=0)return(NULL)
+    pi=mass/sum(mass)
+    p=w*pi[g]/pmax(tot[key],.Machine$double.xmin)
+    list(p=p,pi=pi,w=w,err=max(abs(tot[i]-tot[i+ns])))
+}
+ow=function(a,g,ns,e,m){
+    w=ifelse(a==0,e,1-e)*m;w[m==0|is.na(e)]=0
+    wave(a,g,ns,w)
+}
+ci=function(x){
+  y=x[is.finite(x)];n=length(y)
+  if(n<4750)return(c(valid_boot=n,boot_sd=NA,ci_lo=NA,ci_hi=NA))
+  z=quantile(y,c(.025,.975),type=7,names=FALSE)
+  c(valid_boot=n,boot_sd=sd(y),ci_lo=z[1],ci_hi=z[2])
+}
+draw=function(f,seed){
+ stopifnot(nrow(f)>0,!is.unsorted(f$competition_id))
+ key=paste(f$competition_id,f$season_id,sep="/")
+ groups=split(seq_len(nrow(f)),factor(key,levels=unique(key)))
+ RNGkind("L'Ecuyer-CMRG","Inversion","Rejection");set.seed(seed)
+ z=matrix(0L,nrow(f),B)
+ for(i in seq_len(B))for(group in groups){
+    n=length(group);z[group,i]=tabulate(sample.int(n,n,replace=TRUE),nbins=n)
+ }
+ stopifnot(all(colSums(z)==nrow(f)));z
+}
+mkref=function(x){
+    mm=makeX(x)
+    raw=mm$raw[,names(mm$center),drop=FALSE];storage.mode(raw)="double"
+    list(a=as.integer(x$A),g=match(x$stratum,mm$levels),ns=length(mm$levels),n=nrow(x),miss=anyNA(x[,..numericX]),raw=raw,mm=mm,d=x)
+}
+lib=file.path(I,'newton_3b.dylib')
+if(file.exists(lib))dyn.load(lib)
+reestimate=function(ref,m,pi){
+   g=ref$g;ns=ref$ns;a=ref$a
+   ct=tabulate((g+a*ns)[m>0],2L*ns)
+   keep=ct[seq_len(ns)]>0&ct[seq_len(ns)+ns]>0
+   lost=sum(pi[!keep]);m[!keep[g]]=0L
+   if(!any(keep)||lost>.1)return(list(status='LOST_STRATA',lost=lost))
+   if(!ref$miss){
+      z=.C("fit3b",as.integer(c(ref$n,ncol(ref$raw),ns)),ref$raw,g,a,as.integer(m),e=double(ref$n),diag=double(4))
+      if(z$diag[1]==1){
+          z$e[m==0]=NA_real_
+          return(list(status='OK',lost=lost,e=z$e,method='Newton',grad=z$diag[2],m=m,slopes=z$diag[4]))
+      }
+   }
+   j=rep.int(seq_len(ref$n),m)
+   if(ref$miss){mm=makeX(ref$d[j]);M=mm$M;pen=mm$pen}
+   else{
+      X=ref$raw[j,,drop=FALSE];Z=sweep(X,2,colMeans(X));s=sqrt(colMeans(Z^2))
+      ok=s>0&apply(X,2,function(x)min(x)!=max(x))
+      M=cbind(diag(ns)[g[j],keep,drop=FALSE],sweep(Z[,ok,drop=FALSE],2,s[ok],"/"))
+      pen=c(rep(0,sum(keep)),rep(1,sum(ok)))
+   }
+   fit=solve_logit(M,a[j],pen)
+   if(!fit$ok)return(list(status=paste0("FIT_",fit$reason),lost=lost))
+   e=rep(NA_real_,ref$n);e[j]=fit$e
+   list(status='OK',lost=lost,e=e,method=paste0('R_',fit$method),grad=fit$maxgrad,m=m,slopes=sum(pen))
+}
+maprep=function(fun,ids=seq_len(B),cores=6L){
+    result=parallel::mclapply(ids,fun,mc.cores=cores,mc.preschedule=TRUE,mc.set.seed=FALSE)
+    if(any(vapply(result,inherits,logical(1),"try-error")))stop("Worker failure")
+    result
+}
+statsW=function(x,p){
+    mass=rowsum(cbind(p*(1-x$A),p*x$A),x$game)
+    K=1/c(sum(p[x$A==0]^2),sum(p[x$A==1]^2));C=1/colSums(mass^2)
+    k=sum(rowSums(mass)^2)/sum(mass^2)
+    list(K=K,E=C/k,C=C,kappa=k)
+}
+roundcols=function(t,cols=c("estimate","boot_sd","ci_lo","ci_hi")){
+   for(k in intersect(cols,names(t)))for(n in c(6,3)){
+      z=t[[k]];val=ifelse(is.finite(z),sprintf(paste0("%.",n,"f"),z),NA_character_)
+      if(n==3){use=is.finite(z)&abs(z)<.0005&z!=0;val[use]=sprintf("%.6f",z[use])}
+      set(t,j=paste0(k,'_',n,'dp'),value=val)
+   };t
+}
+
+===== refit_locked_3b.R =====
+# One fixed, outcome-free replay. Reuse the exact design expressions, row order and per-match multiplicities.
+script=normalizePath(sub("^--file=","",grep("^--file=",commandArgs(FALSE),value=TRUE)[1]))
+P=dirname(script);A=dirname(P);D=file.path(A,"blinded_3a_v12");O=file.path(A,"results_3b")
+I=file.path(O,"derived");L=file.path(O,"logs");T=file.path(O,"tables")
+Sys.umask("0077")
+setwd(D)
+commandArgs=function(trailingOnly=TRUE)"--lib"
+source(file.path(P,"audit_3a_gate_v12.R"),local=TRUE)
+rm(commandArgs)
+ww=read0("weights_3a.csv");a=read0("design_3a.csv");d=a[match(ww$row_uid,a$row_uid)]
+frame=fread("bootstrap_frame.csv");layer=fread("layers_3a.csv")[kept==TRUE]
+si=match(d$stratum,layer$stratum);ns0=nrow(layer)
+mult=readRDS("design_multiplicities.rds")
+midx=match(d$match_cluster_id,frame$match_cluster_id)
+stopifnot(identical(dim(mult),c(1089L,5000L)),nrow(d)==1570L,!anyNA(midx),!anyNA(si))
+B=5000L;target=file.path(I,'locked_refits_3b.rds')
+stopifnot(!file.exists(target),file.exists(file.path(L,'preflight_3b.json')))
+base=makeX(d);cached=base$raw[,names(base$center),drop=FALSE]
+hasna=anyNA(d[,..numericX]);it=diag(ns0)
+sums=function(x,idx,n){
+   v=rowsum(x,idx,reorder=FALSE);z=numeric(n);z[as.integer(rownames(v))]=v[,1];z
+}
+run=function(idx){
+  jj=rep.int(seq_len(nrow(d)),mult[midx,idx]);g=si[jj];tr=d$A[jj]
+  kept=tabulate(g[tr==1],ns0)>0&tabulate(g[tr==0],ns0)>0
+  lost=sum(layer$pi[!kept]);stopifnot(lost<=.10,any(kept))
+  j=jj[kept[g]];g=si[j];tr=d$A[j]
+  if(!hasna){
+      X=cached[j,,drop=FALSE];Z=sweep(X,2,colMeans(X));s=sqrt(colMeans(Z^2))
+      keep=s>0 & apply(X,2,function(x)min(x)!=max(x))
+      M=cbind(it[g,kept,drop=FALSE],sweep(Z[,keep,drop=FALSE],2,s[keep],"/"))
+      pen=c(rep(0,sum(kept)),rep(1,sum(keep)))
+  }else{mm=makeX(d[j]);M=mm$M;pen=mm$pen}
+  fit=solve_logit(M,tr,pen)
+  stopifnot(fit$ok)
+  w=ifelse(tr==1,1-fit$e,fit$e)
+  u1=sums(w*tr,g,ns0);u0=sums(w*(1-tr),g,ns0)
+  err=max(abs(u1-u0));stopifnot(err<=1e-5)
+  # one propensity per original row, frequency retained separately. Never use it for an absent row.
+  e=rep(NA_real_,nrow(d));e[j]=fit$e
+  if(idx%%500==0)cat(format(Sys.time(),tz="UTC"),idx,"\n")
+  list(e=e,meta=list(replicate=idx,method=fit$method,gradient=fit$maxgrad,layer_error=err,lost=lost,local=fit$attempt))
+}
+res=parallel::mclapply(seq_len(B),run,mc.cores=6L,mc.preschedule=TRUE,mc.set.seed=FALSE)
+stopifnot(all(vapply(res,is.list,logical(1))))
+qc=rbindlist(lapply(res,"[[","meta"));old=fread("design_replicate_qc.csv")
+E=do.call(cbind,lapply(res,"[[","e"))
+stopifnot(all(qc$replicate==old$replicate),all(qc$method==old$method),max(abs(qc$gradient-old$final_gradient))<1e-12)
+save0(qc,file.path(L,"locked_refit_qc_3b.csv"))
+saveRDS(list(e=E,uid=d$row_uid),target,compress=FALSE)
+cat("LOCKED refits match design per replicate, all 5000.\n")
+
+===== estimate_main_3b.R =====
+source(file.path(dirname(normalizePath(sub("^--file=","",grep("^--file=",commandArgs(FALSE),value=TRUE)[1]))),"common_3b.R"))
+# Prespecified sole primary, common-estimation bootstrap for outcomes, decomposition, subgroups and bias.
+E=getE()
+a=d$A;g=match(d$stratum,lay$stratum);ns=nrow(lay);y=d$Y
+stopifnot(!anyNA(y),!QC$confirmed_revoked,all(d$obs_sec==900))
+primary=c("Y","F_f","F_o","Y1","Y2","Y3","xg_f","xg_o","shots_f","shots_o")
+trajectory=grep("^(Y|F_f|F_o|obs_sec)_seg[123]$",names(d),value=TRUE)
+acts=c("B_0","B_1","B_2plus",grep("^next_",names(d),value=TRUE))
+d[,B_0:=1L*(B_cat=="0")];d[,B_1:=1L*(B_cat=="1")];d[,B_2plus:=1L*(B_cat=="2+")]
+stopifnot(all(d$B_0+d$B_1+d$B_2plus==1))
+features=c(primary,trajectory,acts,'over90','shortened','obs_sec','pending')
+Ymat=as.matrix(d[,..features])
+stopifnot(!anyNA(Ymat))
+varbase=cbind(gd=d$gd,rF_net=d$rF_f-d$rF_o,earlyPass=d$earlyPass,earlyShot=d$earlyShot,remP_f=d$remP_f)
+bins1=as.integer(d$sec2>=960);u=(d$sec2-960)/600
+behind=as.integer(d$score3=="behind");ahead=as.integer(d$score3=="ahead")
+groups2=cbind(early=bins1==0,late=bins1==1,draw=d$score3=="draw",behind=behind==1,ahead=ahead==1)
+Z=diag(ns)[g,,drop=FALSE]
+grp=match(d$source_group,c("women_club","women_tournament","men_tournament"))
+levelkeys=paste(lay$competition_id,lay$season_id,sep="/")
+keynames=c('women_club','women_tournament','men_tournament',unique(levelkeys))
+lo=lay$source_group;piAgg=sapply(keynames,function(k)as.numeric(lo==k | levelkeys==k))
+times=lapply(1:5,function(i)lapply(0:1,function(v)unique(midx[groups2[,i]&a==v])))
+coverage=function(mgame) sapply(times,function(t)sapply(t,function(ind)sum(mgame[ind])))
+cells=coverage(rep(1L,nrow(baseframe)))
+time_ok=all(cells[,1:2]>=20);score_ok=all(cells[,3:5]>=20)
+cm=function(x,w)as.vector(crossprod(w,x))
+one=function(e,mgame,point=FALSE){
+  m=mgame[midx];m[is.na(e)]=0
+  owv=ow(a,g,ns,e,m);stopifnot(owv$err<=1e-5)
+  p=owv$p;pi=owv$pi
+  if(point){stopifnot(max(abs(p-ww$p))<1e-12);p=ww$p;pi=lay$pi}
+  raw1=m*a/sum(m*a);raw0=m*(1-a)/sum(m*(1-a))
+  f0=cm(Ymat,p*(1-a));f1=cm(Ymat,p*a);o0=cm(Ymat,raw0);o1=cm(Ymat,raw1)
+  num=c(f0,f1,f1-f0,o0,o1,o1-o0)
+  # Restrict to original common cells for display, without another propensity fit.
+  cov=coverage(mgame)
+  tv=unlist(lapply(1:2,function(i){
+    w=wave(a,g,ns,owv$w,groups2[,i],pi)
+    if(is.null(w)||min(cov[,i])<20||min(cells[,i])<20)return(rep(NA_real_,3))
+    v0=sum(w$p*(1-a)*y);v1=sum(w$p*a*y);c(v0,v1,v1-v0)
+  }))
+  # Weighted least squares with the stratum intercepts projected out algebraically.
+  active=pi>0
+  reg=function(X){
+     z=cbind(Z[,active,drop=FALSE],X);use=p>0;z=z[use,,drop=FALSE]
+     A0=crossprod(z*p[use],z)
+     b0=crossprod(z,p[use]*y[use])
+     fit=tryCatch(as.vector(solve(A0,b0,tol=1e-12)),error=function(e)rep(NA_real_,ncol(z)))
+     tail(fit,ncol(X))
+  }
+  tt=if(time_ok&&all(cov[,1:2]>=20))reg(cbind(a,u,a*u)) else rep(NA_real_,3)
+  ss=if(score_ok&&all(cov[,3:5]>=20))reg(cbind(a,behind,ahead,a*behind,a*ahead)) else rep(NA_real_,5)
+  het=c(tv,tt[3],ss[4],ss[5],ss[1],ss[1]+ss[4],ss[1]+ss[5])
+  # Partial-out the same fixed stratum and A columns from all five standardized benchmarks.
+  X=sweep(varbase,2,cm(varbase,m)/sum(m))
+  sd0=sqrt(cm(X^2,m)/sum(m));X=sweep(X,2,pmax(sd0,1e-18),'/')
+  raw=wave(a,g,ns,m,target=pi)
+  pre=cm(X,raw$p*(2*a-1));post=cm(X,p*(2*a-1))
+  H=cbind(Z[,active,drop=FALSE],a)
+  xx=cbind(y,X)
+  sol=solve(crossprod(H*p,H),crossprod(H*p,xx))
+  resid=xx-H%*%sol
+  sx=resid[,-1,drop=FALSE]
+  gam=cm(sx,p*resid[,1])/cm(sx^2,p)
+  gam[sd0<=1e-15 | cm(sx^2,p)<1e-12]=NA_real_
+  checkarm=function(z){mm=colSums(X*(m*z))/sum(m*z);colSums(sweep(X,2,mm)^2*(m*z))<=1e-12}
+  gam[checkarm(a)|checkarm(1-a)]=NA_real_
+  ref=c(pre,post,gam,abs(pre*gam),pre*gam)
+  c(num,het,ref,cm(piAgg,pi))
+}
+what=c('single','double','delta','raw_single','raw_double','raw_delta')
+het.names=c('early_single','early_double','early_delta','late_single','late_double','late_delta','time_interaction','behind_interaction','ahead_interaction','draw','behind','ahead')
+bn=c("delta_pre","delta_post","gamma","abs_product","product")
+colv=c(unlist(lapply(what,function(x)paste(features,x,sep=':'))),paste0("hetero:",het.names),unlist(lapply(bn,function(k)paste(colnames(varbase),k,sep=":"))),paste0('weight:',keynames))
+target=file.path(I,'primary_boot_3b.rds')
+if(!file.exists(target)){
+  pt=one(ww$e,rep.int(1L,nrow(baseframe)),TRUE)
+  mat=do.call(rbind,maprep(function(i)one(E[,i],mult[,i]),cores=4L))
+  stopifnot(length(pt)==ncol(mat),length(colv)==length(pt),nrow(mat)==5000)
+  names(pt)=colnames(mat)=colv
+  rds(list(point=pt,boot=mat),'primary_boot_3b.rds')
+}else{old=readRDS(target);pt=old$point;mat=old$boot;stopifnot(identical(names(pt),colv))}
+stopifnot(max(abs(mat[,'Y:delta']-mat[,'F_f:delta']+mat[,'F_o:delta']))<1e-12)
+stopifnot(max(abs(mat[,'Y:delta']-rowSums(mat[,paste0("Y_seg",1:3,":delta")])))<1e-12)
+res=as.data.table(t(apply(mat,2,ci)))
+res[,measure:=colv];res[,estimate:=unname(pt)]
+res[,status:=ifelse(!is.finite(estimate),'NOT_ESTIMABLE',ifelse(valid_boot<4750,'INSUFFICIENT_VALID','OK'))]
+res=roundcols(res);tab(res,"all_main_intervals_3b.csv")
+readci=function(name)res[measure==name,.(valid_boot,boot_sd,ci_lo,ci_hi,status)]
+# Explicit outcome units and post-hoc scale translation. No post-hoc power.
+singlearm=a==0;doublearm=a==1
+N0=as.integer(table(singlearm)[2]);N1=sum(a)
+outcome=function(k){
+  col=function(code)unname(pt[paste(k,code,sep=':')])
+  v=Ymat[,k];s0=sd(v[singlearm]);s1=sd(v[doublearm]);sa=sd(v)
+  sw=sqrt(((N0-1)*s0^2+(N1-1)*s1^2)/(N0+N1-2))
+  kind=if(k=='Y')'CONFIRMATORY' else if(k%in%c('F_f','F_o'))'PRIMARY_COMPONENT' else 'EXPLORATORY'
+  x=data.table(metric=k,role=kind,n_single=N0,n_double=N1,valid_single=sum(is.finite(v)&singlearm),valid_double=sum(is.finite(v)&doublearm),
+       raw_single=col('raw_single'),raw_double=col('raw_double'),raw_difference=col('raw_delta'),mu_single=col('single'),mu_double=col('double'),estimate=col('delta'),
+       sd_single=s0,sd_double=s1,sd_combined=sa,sd_pooled_within=sw,precision_guard=sa*.213481,precision_kish=sa*.150325,precision_guard_full=sa*lock$mde,precision_kish_full=sa*lock$kish_mde,
+       B=B)
+  for(j in c('single','double','raw_single','raw_double','raw_delta')){
+      ci0=readci(paste(k,j,sep=':'))
+      for(n in c('ci_lo','ci_hi','boot_sd'))set(x,j=paste(j,n,sep='_'),value=ci0[[n]])
+  }
+  cbind(x,readci(paste(k,'delta',sep=':')))
+}
+tbl=rbindlist(lapply(primary,outcome))
+tbl[,primary_decision:=NA_character_]
+tbl[metric=='Y',primary_decision:=if(QC$confirmed_revoked||valid_boot<4750)'SUSPEND' else if(ci_lo>0||ci_hi<0)'EXCLUDES_ZERO' else 'INCLUDES_ZERO']
+tab(roundcols(tbl,c('estimate','mu_single','mu_double','raw_single','raw_double','raw_difference','ci_lo','ci_hi','boot_sd')),'table3_primary_secondary.csv')
+t0=rbindlist(lapply(c(trajectory,acts,'over90','shortened','obs_sec','pending'),outcome))
+tab(roundcols(t0[metric%in%trajectory]),'trajectory_3b.csv')
+tab(roundcols(t0[!metric%in%trajectory]),'subsequent_actions_3b.csv')
+tab(res[startsWith(measure,'hetero:')],'heterogeneity_3b.csv')
+tab(data.table(cell=colnames(groups2),single_matches=cells[1,],double_matches=cells[2,],rows0=colSums(groups2*(1-a)),rows1=colSums(groups2*a),min20=apply(cells,2,min)>=20),'heterogeneity_support_3b.csv')
+tab(data.table(replicate=seq_len(B),valid_primary=is.finite(mat[,'Y:delta']),weight_error=abs(rowSums(mat[,paste0('weight:',keynames[1:3])])-1),
+  component_error=abs(mat[,'Y:delta']-mat[,'F_f:delta']+mat[,'F_o:delta'])),'primary_replicates_3b.csv',L)
+pi0=rbindlist(lapply(keynames,function(k){
+ name=paste0("weight:",k);sel=(d$source_group==k|paste(d$competition_id,d$season_id,sep='/')==k)
+ design=sum(ww$p[sel])/2;effective=unname(pt[name])
+ stopifnot(abs(design-effective)<1e-12)
+ cbind(data.table(scope=if(k%in%keynames[1:3])'source' else 'season',unit=k,pi_design=design,pi_Y=effective,delta=effective-design,
+   n_single=sum(sel&a==0),n_double=sum(sel&a==1),n_games=uniqueN(d$game[sel])),readci(name))
+}))
+tab(roundcols(pi0,c('pi_design','pi_Y','ci_lo','ci_hi')),'table2_weights_piY.csv')
+bb=fread('balance_3a.csv')[scope=='overall'];nc=fromJSON("nc_3a_summary.json")
+bb=rbind(bb,data.table(variable="NC_heldout",abs_raw=nc$abs_raw,abs_weighted=nc$abs_weighted,scope='overall'),fill=TRUE)
+bb[,role:=ifelse(variable=="NC_heldout","HOLDOUT","BALANCE")]
+arm=fread("arm_diagnostics_3a.csv")
+tab(rbindlist(list(bb,arm[,role:="SUPPORT_ESS"],pi0[,role:="EFFECTIVE_SHARE"],data.table(role='DESIGN_MDE',guard=lock$mde,kish=lock$kish_mde)),fill=TRUE,use.names=TRUE),'table2_baseline_balance.csv')
+tab(rbindlist(lapply(colnames(varbase),function(k){
+  r=data.table(benchmark=k)
+  for(j in bn){
+     name=paste(k,j,sep=':');r[[j]]=unname(pt[name])
+     for(m in c('valid_boot','boot_sd','ci_lo','ci_hi'))r[[paste(j,m,sep='_')]]=readci(name)[[m]]
+  };r
+})),'bias_benchmarks_3b.csv')
+bm=fread(file.path(T,'bias_benchmarks_3b.csv'));best=bm[which.max(abs_product)]
+pr=tbl[metric=='Y'];critical=if(pr$ci_lo<=0&&pr$ci_hi>=0)0 else if(pr$ci_lo>0)pr$ci_lo else pr$ci_hi
+grid=expand.grid(delta_U=c(0,outer(c(.05,.1,.2,.3,.5,1),c(-1,1))),gamma_U=c(0,outer(c(.25,.5,1,2,3),c(-1,1))))
+grid=as.data.table(grid);grid[,type:='GRID']
+if(nrow(best)>0){
+  q=CJ(mult_delta=c(.5,1,2),mult_gamma=c(.5,1,2))
+  q[,sort_id:=.I];q[,type:=best$benchmark];q[,delta_U:=best$delta_pre*mult_delta];q[,gamma_U:=best$gamma*mult_gamma]
+  grid=rbind(grid,q,fill=TRUE)
+}
+grid[,bias:=delta_U*gamma_U];grid[,adjusted:=pr$estimate-bias];grid[,lo:=pr$ci_lo-bias];grid[,hi:=pr$ci_hi-bias]
+tab(grid,'bias_grid_3b.csv')
+tab(data.table(point_product=pr$estimate,interval_product=critical,best=best$benchmark,benchmark_product=best$abs_product),'bias_thresholds_3b.csv')
+cat("Primary and prespecified supplementary summaries complete.\n")
+print(tbl[,.(metric,estimate,ci_lo,ci_hi,valid_boot,primary_decision)])
+
+===== estimate_sensitivity_3b.R =====
+source(file.path(dirname(normalizePath(sub("^--file=","",grep("^--file=",commandArgs(FALSE),value=TRUE)[1]))),"common_3b.R"))
+stopifnot(file.exists(file.path(L,'solver.log')),any(grepl('4 numerical tests passed',readLines(file.path(L,'solver.log')))))
+OQC=QC
+preview=fread('s_branches_counts_3a.csv')
+oldnames=preview$branch
+names5=oldnames;names5[names5=='S6_IPTW']='S6a_IPTW';names5[names5=='S6_caliper']='S6b_caliper'
+branches=c('Main','S1','S2_complete','S2_exact','S2_common_unadjusted','S2_legacy_complete','S2_legacy_exact','S3a_strict_9a','S3b_p1a_only','S3c_v10_unmerged','S3d_minute','S3e_chain120','S3_strict','S4_10','S4_20','S5','S6a_IPTW','S6b_caliper','S6c_no_source_int',paste0('S7',letters[1:5]),'S7f_strict_clock','S8a','S8b',grep('^S9_',names5,value=TRUE),'S10a','S10b')
+stopifnot(setequal(names5,branches),length(branches)==42)
+names(oldnames)=names5
+Bmain=getE()
+has=function(k,field='kept')grepl(paste0('|',oldnames[k],'|'),paste0('|',dat[[field]],'|'),fixed=TRUE)
+brframe=function(k){
+  if(k=='S3a_strict_9a')return(baseframe[no_risk==1])
+  if(k=='S3b_p1a_only')return(frame[which(a_clean==1)])
+  if(k=='S3c_v10_unmerged')return(frame[which(u_clean==1)])
+  if(k=='S3_strict')return(baseframe[no_card==1])
+  if(k=='S7a')return(baseframe[no_injury==1])
+  if(k=='S7b')return(frame[readable==1])
+  if(k=='S7c')return(baseframe[regular==1])
+  if(k=='S7d')return(baseframe[!(competition_id==53&season_id==106|competition_id==37&season_id==281)])
+  if(k=='S7f_strict_clock')return(baseframe[no_clock==1])
+  if(startsWith(k,'S9_leave_'))return(baseframe[competition_id!=as.integer(sub('S9_leave_','',k))])
+  if(startsWith(k,'S9_'))return(baseframe[source_group==sub('S9_','',k)])
+  baseframe
+}
+sn=as.integer(sub('^S([0-9]+).*','\\1',branches[-1]))
+idx=c(0,ave(seq_along(sn),sn,FUN=seq_along))
+seeds=rbindlist(lapply(seq_along(branches),function(i){
+ k=branches[i];f=brframe(k);same=identical(f$game,baseframe$game)
+ seed=if(same)20261217L else 20261217L+100L*sn[i-1L]+idx[i]
+ data.table(branch=k,order_in_S=idx[i],frame_n=nrow(f),seasons=uniqueN(paste(f$competition_id,f$season_id)),same_frame=same,
+ seed=if(k=='S7e')NA_integer_ else seed,source=if(k=='S7e')'NOT_ESTIMABLE' else if(same)'design_RDS' else 'fixed_serial_R',B=if(k=='S7e')0L else B)
+}))
+seeds=rbind(seeds,data.table(branch="team_season",order_in_S=NA_integer_,frame_n=uniqueN(rbind(baseframe[,.(competition_id,season_id,team=side1)],baseframe[,.(competition_id,season_id,team=side2)])),seasons=13,same_frame=FALSE,seed=20261218L,source="focal_team_by_season",B=5000L))
+tab(seeds,'seeds_3b.csv',L)
+# Prepare all alternative frames once, in ascending numeric competition/season/game order.
+getdraw=function(k){
+ row=seeds[branch==k];if(row$same_frame)return(mult)
+ name=paste0('draws_',k,'_3b.rds');p=file.path(I,name)
+ if(file.exists(p))return(readRDS(p))
+ z=draw(brframe(k),row$seed);rds(z,name);z
+}
+for(k in seeds[source=='fixed_serial_R',branch])invisible(getdraw(k))
+scores=function(w,y,a){
+ if(is.null(w)||any(!is.finite(w$p)))return(c(NA_real_,NA_real_,NA_real_))
+ p=w$p;u=sum(p[a==0]*y[a==0],na.rm=TRUE);v=sum(p[a==1]*y[a==1],na.rm=TRUE)
+ c(u,v,v-u)
+}
+weighted=function(z,m,e,sp){
+ a=z$a;g=z$g;ns=z$ns;kind=z$kind
+ if(kind=='S6a_IPTW'){
+   nn=bins(m,g,ns);rho=(bins(m*a,g,ns)/pmax(nn,1))[g]
+   v=ifelse(a==1,rho/e,(1-rho)/(1-e));v[m==0]=0
+   win=numeric(length(a))
+   for(aa in 0:1){
+      j=which(a==aa&m>0L)
+      q=quantile(rep.int(v[j],m[j]),c(.01,.99),names=FALSE,type=7)
+      win[j]=pmin(q[2],pmax(q[1],v[j]))
+   }
+   return(wave(a,g,ns,m*win,target=nn))
+ }
+ if(kind=='S6b_caliper'){
+   eta=qlogis(e);cal=.20*sd(rep.int(eta,m))
+   p=numeric(length(a))
+   for(b in sp){
+     j=b$j[m[b$j]>0];l=b$l[m[b$l]>0]
+     if(!length(j)||!length(l))next
+     good=(abs(outer(eta[j],eta[l],'-'))<=cal)&outer(z$game[j],z$game[l],'!=')
+     n=as.vector(good%*%m[l])
+     p[j]=m[j]*(n>0)
+     p[l]=m[l]*as.vector(crossprod(good,m[j]/pmax(n,1)))
+   }
+   if(sum(p[a==1])==0)return(NULL)
+   p=p/sum(p[a==1]);return(list(p=p,pi=bins(p,g,ns)/2,w=p))
+ }
+ ow(a,g,ns,e,m)
+}
+makecase=function(k){
+ globalreuse=k%in%c('Main','S2_complete','S4_10','S4_20','S5','S6a_IPTW','S6b_caliper','S6c_no_source_int','S10a')
+ x=if(globalreuse)copy(d) else dat[has(k)]
+ if(globalreuse)stopifnot(setequal(x$token,dat$token[has(k)]))
+ if(grepl('_exact$',k)){
+    dir=if(k=='S2_exact')x$direction else x$old_direction
+    stopifnot(!anyNA(dir));x$stratum=paste0(x$stratum,'_D',dir)
+ }
+ if(!globalreuse)setorder(x,game,stop_index,team_code)
+ add_source<<-k!='S6c_no_source_int'
+ ref=mkref(x)
+ f=brframe(k);ii=match(x$game,f$game)
+ pp=preview[branch==oldnames[k]]
+ stopifnot(!anyNA(ii),ref$ns==pp$strata,nrow(x)==pp$single+pp$double,sum(x$A)==pp$double,uniqueN(x$game)==pp$matches)
+ a=ref$a;g=ref$g;ns=ref$ns
+ if(globalreuse){
+     lockw=if(k=='S6c_no_source_int')read0('noA3/weights_3a.csv') else ww
+     stopifnot(identical(x$row_uid,lockw$row_uid))
+     e=lockw$e;solver='locked'
+ }else{
+     fx=solve_logit(ref$mm$M,a,ref$mm$pen)
+     if(!fx$ok)return(list(failure=paste0("ORIGINAL_",fx$reason),x=x,ns=ns))
+     e=fx$e;solver=fx$method
+ }
+ raw=ow(a,g,ns,e,rep(1L,nrow(x)))
+ if(raw$err>1e-5)return(list(failure='ORIGINAL_LAYER',x=x,ns=ns))
+ if(globalreuse)stopifnot(max(abs(raw$p-lockw$p))<1e-12)
+ tar=if(k=='S4_10')x$Y_600 else if(k=='S4_20')x$Y_1200 else if(k=='S10a')x$Y_90 else x$Y
+ if(k!='S5')stopifnot(!anyNA(tar))
+ z=list(kind=k,x=x,ref=ref,a=a,g=g,ns=ns,game=x$game,y=tar,pi=raw$pi,ii=ii,e=e,solver=solver,reuse=globalreuse&&k!='S6c_no_source_int')
+ z$sp=if(k=='S6b_caliper')lapply(seq_len(ns),function(i)list(j=which(g==i&a==1),l=which(g==i&a==0))) else list()
+ z
+}
+evalone=function(z,m,e){
+ a=z$a;g=z$g;ns=z$ns
+ w=weighted(z,m,e,z$sp)
+ if(is.null(w))return(NULL)
+ if(z$kind=='S5'){
+   live=z$x$L
+   w=wave(a,g,ns,w$w,is.finite(live)&live>0&is.finite(z$y),w$pi)
+   if(is.null(w))return(NULL)
+   v=scores(w,z$y,a);t=scores(w,live,a)
+   rate=600*v[1:2]/t[1:2]
+   return(list(v=c(rate,diff(rate),v,t),w=w))
+ }
+ list(v=scores(w,z$y,a),w=w)
+}
+audit=function(z,w,k){
+ j=which(w$p>0)
+ x=z$x[j];p=w$p[j];m=statsW(x,p)
+ bal=smdvec(z$ref$mm$raw[j,,drop=FALSE],x$A,p,z$ref$mm$binary)
+ per=sapply(c('women_club','women_tournament','men_tournament'),function(key)sum(p[x$source_group==key])/2)
+ list(n0=sum(x$A==0),n1=sum(x$A==1),ng=uniqueN(x$game),ns=uniqueN(x$stratum),max=max(bal$abs_weighted),K=min(m$K),E=min(m$E),women=unname(per[1]),source=per,
+      balance=bal[,.(branch=k,variable,abs_raw,abs_weighted)],
+      share=data.table(branch=k,season=paste(x$competition_id,x$season_id,sep='/'),source=x$source_group,pi=p/2)[,.(pi=sum(pi)),by=.(branch,season,source)])
+}
+failrow=function(k,msg) {
+  x=preview[branch==oldnames[k]]
+  data.table(branch=k,N_single=x$single,N_double=x$double,matches=x$matches,strata=x$strata,status=msg,valid_boot=0L,B=0L)
+}
+runbranch=function(k){
+ if(k=='S7e')return(list(summary=failrow(k,'NOT_ESTIMABLE_NO_INDEPENDENT_ROLES')))
+ z=makecase(k)
+ if(!is.null(z$failure))return(list(summary=failrow(k,z$failure)))
+ ar=evalone(z,rep(1L,length(z$a)),z$e)
+ if(is.null(ar))return(list(summary=failrow(k,'NO_COMMON_SUPPORT')))
+ at=audit(z,ar$w,k)
+ key=if(k=="S5")c("S5_rate_per_600","S5_same_rows_Y","S5_live_seconds") else k
+ if(k=="S6b_caliper"){
+    stopifnot(at$n0==752,at$n1==637,at$ng==815)
+ }
+ Z=getdraw(k)
+ job=function(i){
+     m=Z[z$ii,i];no=function(status,lost=NA_real_)list(y=rep(NA_real_,length(ar$v)),qc=list(replicate=i,status=status,lost=lost))
+     if(z$reuse){
+        e=Bmain[,i]
+        m[is.na(e)]=0L
+        q=list(method='design_replay',grad=NA_real_,lost=sum(z$pi[bins(m,z$g,z$ns)==0]))
+     }else{
+        q=reestimate(z$ref,m,z$pi)
+        if(q$status!='OK')return(no(q$status,q$lost))
+        m=q$m;e=q$e
+     }
+     b0=ow(z$a,z$g,z$ns,e,m)
+     if(is.null(b0)||b0$err>1e-5)return(no('LAYER',q$lost))
+     v=evalone(z,m,e)
+     if(is.null(v)||any(!is.finite(v$v)))return(no('UNDEFINED',q$lost))
+     list(y=v$v,qc=list(replicate=i,status="OK",method=q$method,gradient=q$grad,layer_error=b0$err,lost=q$lost))
+ }
+ result=maprep(function(i)tryCatch(job(i),error=function(err)list(y=rep(NA_real_,length(ar$v)),qc=list(replicate=i,status=paste0('ERROR_',class(err)[1])))))
+ qc=rbindlist(lapply(result,"[[","qc"),use.names=TRUE,fill=TRUE);qc[,branch:=k]
+ boot=do.call(rbind,lapply(result,"[[","y"))
+ ss=rbindlist(lapply(seq_along(key),function(i){
+    j=3L*i;cc=ci(boot[,j]);st=if(cc[1]<4750)'INSUFFICIENT_VALID' else if(k=='S5'&&QC$S5_descriptive_only)'CONDITIONAL_DESCRIPTION_ONLY' else if(k=='S3_strict')'DESCRIPTION_ONLY' else if(k=='Main')'PRIMARY_REFERENCE' else 'SENSITIVITY'
+    ans=data.table(branch=key[i],frame_branch=k,seed=seeds[branch==k,seed],N_single=at$n0,N_double=at$n1,matches=at$ng,strata=at$ns,
+     input_single=sum(z$a==0),input_double=sum(z$a==1),input_matches=uniqueN(z$x$game),input_strata=z$ns,frame_n=nrow(Z),max_abs_smd=at$max,min_K=at$K,min_E=at$E,
+     women_club_pi=at$women,women_tournament_pi=unname(at$source[2]),men_tournament_pi=unname(at$source[3]),solver=z$solver,
+     single=ar$v[j-2],double=ar$v[j-1],estimate=ar$v[j],B=B,status=st)
+    cbind(ans,as.data.table(as.list(cc)))
+ }))
+ list(summary=ss,qc=qc,bal=at$balance,share=at$share,boot=boot,point=ar$v)
+}
+dataout=list()
+# Reproduce the separate precision-preserving direct-loss jobs even when invoked serially.
+direct_jobs=c('S3d_minute','S3e_chain120','S3_strict','S6c_no_source_int',setdiff(grep('^S(7|8|9)',branches,value=TRUE),'S7e'),'S10b')
+for(k in branches){
+ name=paste0('branch_',k,'_3b.rds');p=file.path(I,name)
+ if(file.exists(p))q=readRDS(p) else {
+    cat(format(Sys.time(),tz="UTC"),k,"begin\n")
+    if(k%in%direct_jobs){
+       stopifnot(any(grepl('12 numerical tests passed',readLines(file.path(L,'solver_diff.log')))))
+       extra=file.path(I,'newton_diff_3b.dylib');dyn.unload(lib);dyn.load(extra)
+    }
+    q=runbranch(k)
+    if(k%in%direct_jobs){q$loss='direct difference';dyn.unload(extra);dyn.load(lib)}
+    if(!is.null(q$qc)&&any(startsWith(q$qc$status,'ERROR_')))stop('Unhandled computation error in ',k)
+    rds(q,name)
+ }
+ if(k%in%direct_jobs)stopifnot(identical(q$loss,'direct difference'))
+ dataout[[k]]=q;cat(k,as.integer(q$summary$valid_boot[1]),q$summary$status[1],"\n")
+}
+collapse=function(key)rbindlist(lapply(dataout,"[[",key),use.names=TRUE,fill=TRUE)
+alltab=roundcols(collapse('summary'))
+# In a completed release, compare unrounded output with the unannotated data, not the presentation copy.
+stage_table=function(z,name){
+ if(file.exists(file.path(I,paste0("unannotated_",name))))tab(z,paste0("unannotated_",name),I) else tab(z,name)
+}
+stage_table(alltab,'tableS4_all_sensitivity_branches.csv')
+core=alltab[!startsWith(branch,'S9_leave_') & !branch%in%c('S2_complete','S2_legacy_complete','S3_strict','S5_live_seconds')]
+stage_table(core,'table4_sensitivity_summary.csv')
+tab(collapse('share'),'tableS4_effective_seasons.csv')
+tab(collapse('bal'),'tableS4_balance.csv')
+qc0=collapse('qc')
+tab(qc0,'sensitivity_replicates_3b.csv',L)
+tab(qc0[,.N,by=.(branch,status,method)],'sensitivity_solver_counts_3b.csv',L)
+cat("Branches complete",nrow(alltab),"display rows\n")
+
+===== stage_iptw_3b.R =====
+source(file.path(dirname(normalizePath(sub("^--file=","",grep("^--file=",commandArgs(FALSE),value=TRUE)[1]))),"common_3b.R"))
+
+# Before S6a is first evaluated, load just the branch functions, with per-arm quantiles per SAP §5.
+f=readLines(file.path(P,"estimate_sensitivity_3b.R"))
+f=f[2:(match('dataout=list()',f)-1L)]
+idx=grep('q=quantile\\(rep.int\\(v,m\\)',f)
+if(length(idx))f=c(head(f,idx-1),strsplit("   win=numeric(length(a))\n   for(aa in 0:1){\n      j=which(a==aa&m>0L)\n      q=quantile(rep.int(v[j],m[j]),c(.01,.99),names=FALSE,type=7)\n      win[j]=pmin(q[2],pmax(q[1],v[j]))\n   }\n   return(wave(a,g,ns,m*win,target=nn))",'\n')[[1]],tail(f,-(idx+1L)))
+stopifnot(any(grepl('v[j],m[j]',f,fixed=TRUE)))
+eval(parse(text=f))
+name="branch_S6a_IPTW_3b.rds"
+stopifnot(!file.exists(file.path(I,name)))
+q=runbranch("S6a_IPTW")
+stopifnot(!is.null(q$qc),!any(startsWith(q$qc$status,'ERROR_')))
+rds(q,name)
+print(q$summary[,.(branch,N_single,N_double,valid_boot,status)])
+
+===== stage_late_3b.R =====
+source(file.path(dirname(normalizePath(sub("^--file=","",grep("^--file=",commandArgs(FALSE),value=TRUE)[1]))),"common_3b.R"))
+
+# Run the not-yet-attempted branches listed here in their own R process.
+# Same formula at every trial step. Stable direct evaluation of loss changes.
+stopifnot(any(grepl('12 numerical tests passed',readLines(file.path(L,'solver_diff.log')))))
+dyn.unload(lib)
+dyn.load(file.path(I,'newton_diff_3b.dylib'))
+f=readLines(file.path(P,"estimate_sensitivity_3b.R"))
+f=f[2:(match('dataout=list()',f)-1L)]
+eval(parse(text=f))
+base_map=maprep
+maprep=function(fun,ids=seq_len(B),cores=3L)base_map(fun,ids,cores)
+ids=c('S3d_minute','S3e_chain120','S3_strict','S6c_no_source_int',grep('^S(7|8|9)',branches,value=TRUE),'S10b')
+stopifnot(all(ids%in%branches))
+for(k in setdiff(ids,'S7e')){
+ name=paste0('branch_',k,'_3b.rds');p=file.path(I,name)
+ if(file.exists(p))next
+ cat(format(Sys.time(),tz='UTC'),k,'begin\n')
+ q=runbranch(k)
+ if(!is.null(q$qc)&&any(startsWith(q$qc$status,'ERROR_')))stop('Unhandled computation error in ',k)
+ q$loss='direct difference'
+ rds(q,name)
+ cat(k,q$summary$valid_boot[1],q$summary$status[1],'\n')
+}
+
+===== branch_audit_3b.R =====
+source(file.path(dirname(normalizePath(sub("^--file=","",grep("^--file=",commandArgs(FALSE),value=TRUE)[1]))),"common_3b.R"))
+
+# Aggregate support and uncertainty audit. Reconstruct original design points for checking only.
+f=readLines(file.path(P,'estimate_sensitivity_3b.R'))
+eval(parse(text=f[2:(match('dataout=list()',f)-1L)]))
+orig=fread(file.path(T,'tableS4_all_sensitivity_branches.csv'))
+results=list();strata_audit=list();allcheck=list()
+for(k in branches){
+ res=readRDS(file.path(I,paste0("branch_",k,"_3b.rds")))
+ if(k=='S7e'){stopifnot(is.null(res$boot));next}
+ z=makecase(k)
+ r=evalone(z,rep(1L,length(z$a)),z$e)
+ stopifnot(max(abs(res$point-r$v))<1e-12)
+ x=z$x;p=r$w$p;e=z$e;g=z$g;a=z$a
+ sp=which(p>0)
+ si=preview[branch==oldnames[k]]
+ q=orig[frame_branch==k]
+ s0=statsW(x,p)
+ stopifnot(nrow(q)==length(res$point)/3,length(res$qc$replicate)==5000,all(res$qc$replicate==1:5000))
+ for(id in seq_len(nrow(q))){
+   for(j in 1:3){
+     col=3*(id-1)+j;v=ci(res$boot[,col])
+     if(j==3)stopifnot(abs(q$estimate[id]-r$v[col])<1e-12,abs(q$ci_lo[id]-v[3])<1e-12,abs(q$ci_hi[id]-v[4])<1e-12)
+     allcheck[[length(allcheck)+1]]=cbind(data.table(branch=q$branch[id],arm=c('single','double','delta')[j],estimate=r$v[col],B=B),as.data.table(as.list(v)))
+   }
+ }
+ band=rep(FALSE,nrow(x))
+ for(j in unique(g[sp])){
+   sel=sp[g[sp]==j];u=e[sel[a[sel]==0]];v=e[sel[a[sel]==1]]
+   left=max(.05,min(u),min(v));right=min(.95,max(u),max(v))
+   band[sel]=e[sel]>=left&e[sel]<=right
+ }
+ sets=c(split(sp,paste0("source/",x$source_group[sp])),split(sp,paste0("season/",x$competition_id[sp],"/",x$season_id[sp])),split(sp,paste0("stratum/",x$stratum[sp])))
+ per=rbindlist(lapply(names(sets),function(n){
+    j=sets[[n]]
+    m=if(min(sum(a[j]==0),sum(a[j]==1))>1)smdvec(z$ref$mm$raw[j,,drop=FALSE],a[j],p[j],z$ref$mm$binary) else NULL
+    data.table(branch=k,cell=n,n0=sum(a[j]==0),n1=sum(a[j]==1),pi=sum(p[j])/2,
+     worst_variable=if(is.null(m))NA_character_ else m$variable[which.max(m$abs_weighted)],
+     worst_smd=if(is.null(m))NA_real_ else max(m$abs_weighted))
+ }))
+ strata_audit[[k]]=per
+ mx=max(per[startsWith(cell,'season/'),pi])
+ weak=sum(per[startsWith(cell,'stratum/') & pmin(n0,n1)<10,pi])
+ md=2.801585218*sqrt(sum(1/s0$E))
+ high=per[startsWith(cell,'source/') & pi>=.20 & !is.na(worst_smd) & worst_smd>=.20,cell]
+ results[[k]]=rbindlist(lapply(0:1,function(j){
+   n0=if(j==0)si$raw_single else si$raw_double
+   ii=which(p>0&a==j)
+   data.table(branch=k,A=j,pre_sparse=n0,post_weight_n=length(ii),retention=length(ii)/n0,
+   support_n=sum(band[ii]),R=sum(band[ii])/n0,support_mass=sum(p[ii][band[ii]]),extreme=mean(e[ii]<.05|e[ii]>.95),max_p=max(p[ii]),
+   K=s0$K[j+1],C=s0$C[j+1],E=s0$E[j+1],MDE_d=md,weak=weak,max_season=mx,max_smd=q$max_abs_smd[1],
+   source_screen=if(length(high))paste(high,collapse='+') else 'NONE')
+ }))
+}
+z=rbindlist(results);u=rbindlist(strata_audit)
+warnings=z[,.(reason=paste(c('N','K','E','MDE','R','weak','dominance','SMD','source_SMD','extreme','p')[c(min(post_weight_n)<300,min(K)<250,min(E)<200,max(MDE_d)>.25,min(R)<.65,max(weak)>.25,max(max_season)>.65,max(max_smd)>=.10,any(source_screen!='NONE'),max(extreme)>=.15,max(max_p)>.025)],collapse='+')),by=branch]
+z=merge(z,warnings,by='branch',sort=FALSE)
+z[,interpretation:=ifelse(reason!='','DESCRIPTIVE_CAUTION','SEE_DESIGN_SCOPE')]
+stopifnot(abs(min(z[branch=='Main',R])-.871590909090909)<1e-12)
+tab(z,'tableS4_support_3b.csv')
+tab(u,'tableS4_group_balance_3b.csv')
+tab(rbindlist(allcheck),'tableS4_arm_intervals_3b.csv')
+print(warnings[reason!=''])
+cat('Point verification and all saved bootstrap intervals checked. No new random draws.\n')
+
+===== dependency_3b.R =====
+source(file.path(dirname(normalizePath(sub("^--file=","",grep("^--file=",commandArgs(FALSE),value=TRUE)[1]))),"common_3b.R"))
+
+teams=function(f){
+    keys=unique(rbind(f[,.(competition_id,season_id,team=side1)],f[,.(competition_id,season_id,team=side2)]))
+    setorder(keys,competition_id,season_id,team)
+    keys[,id:=sprintf("T%03d",.I)]
+    keys
+}
+ref=mkref(d)
+ll=lay[match(ref$mm$levels,stratum)];pr=ll$pi
+stopifnot(!anyNA(pr),abs(sum(pr)-1)<1e-12)
+t0=teams(frame);t1=teams(baseframe)
+Z=draw(t1,20261218L)
+rds(Z,'draws_team_3b.rds')
+key=t1[d,on=.(competition_id,season_id,team=team_code),which=TRUE]
+stopifnot(!anyNA(key),identical(t1$team[key],d$team_code),nrow(t1)==fread(file.path(L,"seeds_3b.csv"))[branch=="team_season",frame_n])
+delta=sum(ww$p*(2*d$A-1)*d$Y)
+one=function(m){
+    fit=reestimate(ref,m,pr)
+    if(fit$status!="OK")return(list(estimate=NA_real_,status=fit$status,lost=fit$lost))
+    w=ow(ref$a,ref$g,ref$ns,fit$e,fit$m)
+    if(is.null(w)||w$err>1e-5)return(list(estimate=NA_real_,status="LAYER",lost=fit$lost))
+    list(estimate=sum(w$p*(2*d$A-1)*d$Y),status="OK",lost=fit$lost,pi=w$pi,gradient=fit$grad,method=fit$method,layer_error=w$err)
+}
+loto=function(i){
+    row=t0[i];b=row$competition_id;s=row$season_id;j=row$team
+    same=ll$competition_id==b&ll$season_id==s
+    gone=frame[competition_id==b&season_id==s&(side1==j|side2==j)]
+    hit=d$game%in%gone$game
+    stopifnot(!any(d$team_code==j&d$competition_id==b&d$season_id==s&!hit))
+    q=one(as.integer(!hit));w=if(is.null(q$pi))rep(NA_real_,length(pr)) else q$pi
+    q$pi=NULL
+    names(w)=ll$stratum
+    out=c(list(case_id=row$id,competition_id=b,season_id=s,source_group=ll$source_group[same][1],
+        index_matches=nrow(gone),frame_matches=sum(gone$clean),deleted_matches=uniqueN(d$game[hit]),deleted_rows=sum(hit),deleted_single=sum(hit&d$A==0),deleted_double=sum(hit&d$A==1),
+        original_pi=sum(pr[same]),remaining_pi=sum(w[same]),women_club_pi=sum(w[ll$source_group=='women_club']),women_tournament_pi=sum(w[ll$source_group=='women_tournament']),men_tournament_pi=sum(w[ll$source_group=='men_tournament']),shift=q$estimate-delta,abs_shift=abs(q$estimate-delta)),q)
+    list(out=out,bycell=data.table(case_id=row$id,stratum=names(w),original_pi=pr,remaining_pi=unname(w)))
+}
+r=maprep(loto,seq_len(nrow(t0)),cores=3L)
+ans=rbindlist(lapply(r,"[[","out"),fill=TRUE)
+tab(ans,'loto_3b.csv')
+tab(rbindlist(lapply(r,"[[","bycell")),'loto_weights_3b.csv')
+cat('deletions',nrow(t0),'clusters',nrow(t1),'contributing',uniqueN(key),'valid',sum(ans$status=='OK'),'\n')
+job=function(i){v=one(Z[key,i]);v$pi=NULL;c(list(replicate=i),v)}
+bo=rbindlist(maprep(job,cores=3L),fill=TRUE)
+tab(bo,'team_replicates_3b.csv',L)
+q=ans[which.max(abs_shift)]
+agg=cbind(data.table(test='DEPENDENCE_ONLY',estimate=delta,teams_index=nrow(t0),teams_frame=nrow(t1),teams_active=uniqueN(key),valid_loto=sum(is.finite(ans$estimate)),lo=min(ans$estimate,na.rm=TRUE),hi=max(ans$estimate,na.rm=TRUE),case_id=q$case_id,competition_id=q$competition_id,season_id=q$season_id,max_abs_shift=q$abs_shift,season_pi_before=q$original_pi,season_pi_after=q$remaining_pi,seed=20261218L,B=B),as.data.table(as.list(ci(bo$estimate))))
+tab(roundcols(agg),'team_dependency_3b.csv')
+print(agg);print(bo[,.N,by=.(status,method)])
+
+===== intervals_3b.R =====
+source(file.path(dirname(normalizePath(sub("^--file=","",grep("^--file=",commandArgs(FALSE),value=TRUE)[1]))),"common_3b.R"))
+
+E=getE()
+aa=d$A;gg=match(d$stratum,lay$stratum);ns=nrow(lay)
+x=cbind(seconds600=d$obs_sec_600,full600=as.numeric(d$obs_sec_600>=600),seconds1200=d$obs_sec_1200,full1200=as.numeric(d$obs_sec_1200>=1200),
+  seconds90=d$obs_sec_90,both=d$over90*d$shortened,over90=d$over90,shortened=d$shortened,
+  Ff600=d$F_f_600,Fo600=d$F_o_600,Ff1200=d$F_f_1200,Fo1200=d$F_o_1200,Ff90=d$F_f_90,Fo90=d$F_o_90)
+stopifnot(!anyNA(x))
+# Additional empirical distributions binned over integer counts, fixed bins; descriptive only.
+h=outer(d$Y,min(d$Y):max(d$Y),FUN='==')*1
+colnames(h)=paste0('freq_',min(d$Y):max(d$Y));x=cbind(x,h)
+obs=function(e,m){
+    m[is.na(e)]=0L
+    w=ow(aa,gg,ns,e,m)
+    ans=function(p){
+       u=crossprod(p*(1-aa),x)/sum(p*(1-aa));v=crossprod(p*aa,x)/sum(p*aa)
+       c(u,v,v-u)
+    }
+    c(ans(w$p),ans(m))
+}
+lab=c('single','double','delta','raw_single','raw_double','raw_delta')
+keys=unlist(lapply(lab,function(z)paste(colnames(x),z,sep=':')))
+p=obs(ww$e,rep(1L,nrow(d)))
+bt=do.call(rbind,maprep(function(i)obs(E[,i],mult[midx,i]),cores=2L))
+tab0=as.data.table(t(apply(bt,2,ci)))
+tab0[,measure:=keys];tab0[,estimate:=p]
+tab0[,status:=ifelse(startsWith(keys,'freq_'),'SUPPLEMENTARY','DESCRIPTIVE')]
+tab(tab0[!startsWith(measure,'freq_')],'S4_S10_duration_3b.csv')
+tab(tab0[startsWith(measure,'freq_')],'initiative_Y_frequency_CI_3b.csv')
+# SUPPLEMENTARY Numerical check ONLY. No editing of the original design solution or any primary estimate.
+ids=fread(file.path(L,'locked_refit_qc_3b.csv'))[method=='BFGS' & gradient>1e-7 & gradient<=1e-6,replicate]
+stopifnot(length(ids)==301)
+ref=mkref(d);base=readRDS(file.path(I,'primary_boot_3b.rds'))
+test=function(i){
+ m=mult[midx,i];e=E[,i];m[is.na(e)]=0L
+ j=rep.int(seq_len(nrow(d)),m)
+ X=ref$raw[j,,drop=FALSE];Z=sweep(X,2,colMeans(X));s=sqrt(colMeans(Z^2))
+ keep=s>0 & apply(X,2,function(x)min(x)!=max(x))
+ gs=gg[j];ok=tabulate(gs,ns)>0
+ M=cbind(diag(ns)[gs,ok,drop=FALSE],sweep(Z[,keep,drop=FALSE],2,s[keep],'/'))
+ pen=c(rep(0,sum(ok)),rep(1,sum(keep)))
+ v=e[j];eta=qlogis(v);V=v*(1-v)
+ H=crossprod(M*sqrt(V));diag(H)=diag(H)+pen
+ # H b_new = X' [V X b_old - (e_old - A)] . No inversion of a rank-deficient X.
+ nb=as.vector(solve(H,crossprod(M,V*eta-v+aa[j])))
+ ne=as.vector(plogis(M%*%nb));grad=max(abs(as.vector(crossprod(M,ne-aa[j]))+pen*nb))
+ ep=e;ep[j]=ne
+ owv=ow(aa,gg,ns,ep,m)
+ stopifnot(grad<=1e-7,owv$err<=1e-5,all(ne>0&ne<1))
+ y=sum(owv$p*d$Y*(2*aa-1));prev=base$boot[i,'Y:delta']
+ data.table(replicate=i,max_abs_e_change=max(abs(ne-v)),check_gradient=grad,check_layer=owv$err,delta_locked=prev,delta_check=y,change=y-prev)
+}
+ret=rbindlist(maprep(test,ids,cores=2L))
+tab(ret,'initiative_precision_replicates_3b.csv',L)
+v0=base$boot[,'Y:delta'];v1=v0;v1[ids]=ret$delta_check
+s=rbindlist(lapply(list(v0,v1),function(x)as.data.table(as.list(ci(x)))))
+s[,label:='SUPPLEMENTARY'];s[,variant:=c('unchanged_reference','numerical_check_only')]
+s[,max_probability_change:=max(ret$max_abs_e_change)];s[,max_delta_change:=max(abs(ret$change))]
+s[,checked:=length(ids)];s[,max_check_gradient:=max(ret$check_gradient)]
+tab(s,'initiative_precision_3b.csv')
+print(s)
+
+===== check_solver_3b.R =====
+source(file.path(dirname(normalizePath(sub("^--file=","",grep("^--file=",commandArgs(FALSE),value=TRUE)[1]))),"common_3b.R"))
+# Independent synthetic frequency vs literal row replication.
+set.seed(731)
+n=1570;ns=23;p=50;g=sort(rep(1:ns,length.out=n))
+x=matrix(rnorm(n*p),n,p);x[,3]=1
+a=as.integer(rbinom(n,1,plogis(x[,2]*.4)))
+ref=list(n=n,ns=ns,g=as.integer(g),a=a,miss=FALSE,raw=x)
+F1=function(m)reestimate(ref,m,rep(1/ns,ns))
+for(k in 1:4){
+ m=tabulate(sample.int(n,n,replace=TRUE),n)
+ fit=F1(m)
+ j=rep(seq_len(n),m)
+ X=x[j,-3];Z=sweep(X,2,colMeans(X));s=sqrt(colMeans(Z^2))
+ M=cbind(diag(ns)[g[j],],sweep(Z,2,s,"/"));pen=c(rep(0,ns),rep(1,p-1))
+ u=solve_logit(M,a[j],pen)
+ stopifnot(fit$status=="OK",u$ok,max(abs(fit$e[j]-u$e))<1e-7)
+ cat(k,fit$method,fit$grad,max(abs(fit$e[j]-u$e)),"\n")
+}
+cat("Elapsed per synthetic refit: ",system.time(for(i in 1:100){m=tabulate(sample.int(n,n,replace=TRUE),n);F1(m)})[3]/100,"\n")
+cat("Input gates OK and 4 numerical tests passed\n")
+
+===== check_diff_3b.R =====
+source(file.path(dirname(normalizePath(sub("^--file=","",grep("^--file=",commandArgs(FALSE),value=TRUE)[1]))),"common_3b.R"))
+dyn.unload(lib)
+dyn.load(file.path(I,'newton_diff_3b.dylib'))
+# Independent synthetic frequency vs literal row replication.
+set.seed(731)
+n=1570;ns=23;p=50;g=sort(rep(1:ns,length.out=n))
+x=matrix(rnorm(n*p),n,p);x[,3]=1
+a=as.integer(rbinom(n,1,plogis(x[,2]*.4)))
+ref=list(n=n,ns=ns,g=as.integer(g),a=a,miss=FALSE,raw=x)
+F1=function(m)reestimate(ref,m,rep(1/ns,ns))
+for(k in 1:12){
+ m=tabulate(sample.int(n,n,replace=TRUE),n)
+ fit=F1(m)
+ j=rep(seq_len(n),m)
+ X=x[j,-3];Z=sweep(X,2,colMeans(X));s=sqrt(colMeans(Z^2))
+ M=cbind(diag(ns)[g[j],],sweep(Z,2,s,"/"));pen=c(rep(0,ns),rep(1,p-1))
+ u=solve_logit(M,a[j],pen)
+ stopifnot(fit$status=="OK",u$ok,max(abs(fit$e[j]-u$e))<1e-7)
+ cat(k,fit$method,fit$grad,max(abs(fit$e[j]-u$e)),"\n")
+}
+cat("Elapsed per synthetic refit: ",system.time(for(i in 1:100){m=tabulate(sample.int(n,n,replace=TRUE),n);F1(m)})[3]/100,"\n")
+cat("Input gates OK and 12 numerical tests passed\n")
+
+===== newton_3b.cpp =====
+// Frequency-equivalent summed ridge logistic Newton steps. Used for additional designs only.
+// Objective, centering and variance include every resampled copy; unpenalized stratum intercepts.
+#include <Accelerate/Accelerate.h>
+#include <vector>
+#include <cmath>
+#include <algorithm>
+using std::vector;
+using std::abs;
+static double logistic(double u){return 1.0/(1.0+std::exp(-u));}
+extern "C" void fit3b(int *dims, double *raw,int *lay,int *a,int *copies,double *out,double *diag){
+ int n=dims[0],p=dims[1],l=dims[2];
+ vector<int> ids; vector<int> map(l,-1);
+ int sl=0,tot=0;
+ for(int i=0;i<n;i++)if(copies[i]>0){ids.push_back(i);tot+=copies[i];map[lay[i]-1]=0;}
+ for(int j=0;j<l;j++)if(map[j]==0)map[j]=sl++;
+ int r=ids.size(),m=sl;
+ if(r<2||sl<1)return;
+ vector<double>X((p+sl)*r);
+ for(int h=0;h<r;h++)X[r*map[lay[ids[h]]-1]+h]=1;
+ for(int k=0;k<p;k++){
+   double *x=raw+k*n; long double sum=0,ss=0;bool vary=false;
+   for(int i:ids){sum+=copies[i]*x[i];if(x[i]!=x[ids[0]])vary=true;}
+   if(!vary)continue;
+   double mu=sum/tot;
+   for(int h=0;h<r;h++){int i=ids[h];double v=x[i]-mu;X[m*r+h]=v;ss+=copies[i]*v*v;}
+   double sd=sqrt((double)(ss/tot));if(!(sd>0))continue;
+   for(int h=0;h<r;h++)X[m*r+h]/=sd;
+   m++;
+ }
+ vector<double> b(m),cand(m),eta(r),diff(r),scale(r),mat(m*r),H(m*m),g(m),db(m);
+ auto obj=[&](const vector<double>& v){
+    cblas_dgemv(CblasColMajor,CblasNoTrans,r,m,1.,X.data(),r,v.data(),1,0.,eta.data(),1);
+    long double q=0;
+    for(int h=0;h<r;h++){double u=eta[h];int i=ids[h];q+=copies[i]*(std::max(u,0.)+log1p(exp(-abs(u)))-u*a[i]);}
+    for(int k=sl;k<m;k++)q+=.5*v[k]*v[k];
+    return double(q);
+ };
+ double q=obj(b);
+ for(int it=0;it<=200;it++){
+    bool bd=false;
+    for(int h=0;h<r;h++){int i=ids[h];double pr=logistic(eta[h]);if(!(pr>0&&pr<1))bd=true;
+       out[i]=pr;diff[h]=copies[i]*(pr-a[i]);scale[h]=sqrt(copies[i]*pr*(1-pr));}
+    if(bd)return;
+    cblas_dgemv(CblasColMajor,CblasTrans,r,m,1.,X.data(),r,diff.data(),1,0.,g.data(),1);
+    double mx=0;
+    for(int k=0;k<m;k++){if(k>=sl)g[k]+=b[k];mx=std::max(mx,abs(g[k]));}
+    diag[1]=mx;diag[2]=it;diag[3]=m-sl;
+    if(mx<=1e-7){diag[0]=1;return;}
+    if(it==200)return;
+    for(int k=0;k<m;k++)for(int h=0;h<r;h++)mat[k*r+h]=X[k*r+h]*scale[h];
+    cblas_dsyrk(CblasColMajor,CblasUpper,CblasTrans,m,r,1.,mat.data(),r,0.,H.data(),m);
+    for(int k=sl;k<m;k++)H[k*m+k]+=1;
+    char ul='U'; int one=1,err=0; db=g;
+    dposv_(&ul,&m,&one,H.data(),&m,db.data(),&m,&err);
+    if(err)return;
+    double slope=cblas_ddot(m,g.data(),1,db.data(),1),step=1;
+    bool pass=false;
+    for(int j=0;j<=40;j++,step/=2){
+      for(int k=0;k<m;k++)cand[k]=b[k]-step*db[k];
+      double q1=obj(cand);
+      if(q1<=q-1e-4*step*slope){if(b==cand)return;b.swap(cand);q=q1;pass=true;break;}
+    }
+    if(!pass)return;
+ }
+}
+
+===== newton_diff_3b.cpp =====
+// Frequency-equivalent summed ridge logistic Newton steps. Used for additional designs only.
+// Objective, centering and variance include every resampled copy; unpenalized stratum intercepts.
+#include <Accelerate/Accelerate.h>
+#include <vector>
+#include <cmath>
+#include <algorithm>
+using std::vector;
+using std::abs;
+// Same line search, evaluate the change directly to avoid subtracting two near-equal losses.
+// log(1+exp(t+h)) - log(1+exp(t)) = log1p(plogis(t)*expm1(h)).
+// For large |h| use the ordinary stable softplus expression instead.
+static double logistic(double u){return 1.0/(1.0+std::exp(-u));}
+extern "C" void fit3b(int *dims, double *raw,int *lay,int *a,int *copies,double *out,double *diag){
+ int n=dims[0],p=dims[1],l=dims[2];
+ vector<int> ids; vector<int> map(l,-1);
+ int sl=0,tot=0;
+ for(int i=0;i<n;i++)if(copies[i]>0){ids.push_back(i);tot+=copies[i];map[lay[i]-1]=0;}
+ for(int j=0;j<l;j++)if(map[j]==0)map[j]=sl++;
+ int r=ids.size(),m=sl;
+ if(r<2||sl<1)return;
+ vector<double>X((p+sl)*r);
+ for(int h=0;h<r;h++)X[r*map[lay[ids[h]]-1]+h]=1;
+ for(int k=0;k<p;k++){
+   double *x=raw+k*n; long double sum=0,ss=0;bool vary=false;
+   for(int i:ids){sum+=copies[i]*x[i];if(x[i]!=x[ids[0]])vary=true;}
+   if(!vary)continue;
+   double mu=sum/tot;
+   for(int h=0;h<r;h++){int i=ids[h];double v=x[i]-mu;X[m*r+h]=v;ss+=copies[i]*v*v;}
+   double sd=sqrt((double)(ss/tot));if(!(sd>0))continue;
+   for(int h=0;h<r;h++)X[m*r+h]/=sd;
+   m++;
+ }
+ vector<double> b(m),cand(m),eta(r),diff(r),scale(r),mat(m*r),H(m*m),g(m),db(m);
+ vector<double> h(r);
+ auto change=[&](double step){
+    double d=0;
+    for(int j=0;j<r;j++){
+      int i=ids[j];double x=-step*h[j],t=eta[j];
+      double l=abs(x)<.5 ? log1p(out[i]*expm1(x)) :
+       std::max(t+x,0.)+log1p(exp(-abs(t+x)))-std::max(t,0.)-log1p(exp(-abs(t)));
+      d+=copies[i]*(l-x*a[i]);
+    }
+    for(int k=sl;k<m;k++){double x=-step*db[k];d+=x*(b[k]+.5*x);}
+    return d;
+ };
+ for(int it=0;it<=200;it++){
+    cblas_dgemv(CblasColMajor,CblasNoTrans,r,m,1.,X.data(),r,b.data(),1,0.,eta.data(),1);
+    bool bd=false;
+    for(int h=0;h<r;h++){int i=ids[h];double pr=logistic(eta[h]);if(!(pr>0&&pr<1))bd=true;
+       out[i]=pr;diff[h]=copies[i]*(pr-a[i]);scale[h]=sqrt(copies[i]*pr*(1-pr));}
+    if(bd)return;
+    cblas_dgemv(CblasColMajor,CblasTrans,r,m,1.,X.data(),r,diff.data(),1,0.,g.data(),1);
+    double mx=0;
+    for(int k=0;k<m;k++){if(k>=sl)g[k]+=b[k];mx=std::max(mx,abs(g[k]));}
+    diag[1]=mx;diag[2]=it;diag[3]=m-sl;
+    if(mx<=1e-7){diag[0]=1;return;}
+    if(it==200)return;
+    for(int k=0;k<m;k++)for(int h=0;h<r;h++)mat[k*r+h]=X[k*r+h]*scale[h];
+    cblas_dsyrk(CblasColMajor,CblasUpper,CblasTrans,m,r,1.,mat.data(),r,0.,H.data(),m);
+    for(int k=sl;k<m;k++)H[k*m+k]+=1;
+    char ul='U'; int one=1,err=0; db=g;
+    dposv_(&ul,&m,&one,H.data(),&m,db.data(),&m,&err);
+    if(err)return;
+    double slope=cblas_ddot(m,g.data(),1,db.data(),1),step=1;
+    cblas_dgemv(CblasColMajor,CblasNoTrans,r,m,1.,X.data(),r,db.data(),1,0.,h.data(),1);
+    bool pass=false;
+    for(int j=0;j<=40;j++,step/=2){
+      for(int k=0;k<m;k++)cand[k]=b[k]-step*db[k];
+      double delta=change(step);
+      if(delta<=-1e-4*step*slope){if(b==cand)return;b.swap(cand);pass=true;break;}
+    }
+    if(!pass)return;
+ }
+}
